@@ -1,3 +1,4 @@
+using Mercato.Application;
 using Mercato.Infrastructure;
 using Mercato.Infrastructure.Persistence;
 using Mercato.Infrastructure.Persistence.Seeding;
@@ -8,6 +9,9 @@ WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 // Services (Phase 3 adds Application/Infrastructure registrations, versioning, middleware).
 builder.Services.AddOpenApi();
 builder.Services.AddInfrastructure(builder.Configuration);
+builder.Services.AddControllers(); // Finds the controller classes in this project.
+// Application layer: MediatR and (later) validators and behaviours.
+builder.Services.AddApplication(builder.Configuration["MediatR:LicenseKey"]);
 
 WebApplication app = builder.Build();
 
@@ -18,6 +22,7 @@ if (app.Environment.IsDevelopment())
 }
 
 app.UseHttpsRedirection();
+app.MapControllers();
 
 // Development only (TR-42): apply pending EF migrations, then insert demo data.
 // In production, migrations are applied by the deployment pipeline, never by the app itself.

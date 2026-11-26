@@ -712,3 +712,229 @@ Queries (TR-20) can project directly from the `DbContext` into DTOs. Repositorie
 | Repository | Loads and saves whole aggregates of one root type; one per aggregate root. |
 | Unit of work | Saves all changes of a use case in one transaction (`IUnitOfWork`, `SaveChangesAsync`). |
 | Over-posting | A client sets fields it should not by sending more data than the endpoint expects. |
+
+---
+
+## 8. Dependency injection, the container, MediatR and the inverted reference (Phase 3)
+
+**Question:** What is dependency injection, what are "the container" and "registrations", what
+does the `DependencyInjection` class in each project do, what does MediatR do, and why does
+Infrastructure reference Application when it is the handler in Application that calls the
+database code?
+
+**Short answer:** a class states in its constructor what it needs; a **container** created by
+ASP.NET Core at startup builds those objects and passes them in. Each layer lists what it offers
+in one `Add...` method. **MediatR** maps a message to its handler. The reference from
+Infrastructure to Application exists so that Infrastructure can implement interfaces that
+Application declares; this keeps the business logic independent of the database.
+
+### 8.1 Dependency injection
+
+A class needs other objects to do its job: its **dependencies**. A handler that loads a product
+needs database access.
+
+```csharp
+// Without DI: the class builds what it needs, so it must know connection strings and EF setup.
+private readonly MercatoDbContext dbContext = new MercatoDbContext(/* options... */);
+```
+
+```csharp
+// With DI: the class only says what it needs. Someone else creates it and passes it in.
+public GetProductByIdHandler(MercatoDbContext dbContext)
+{
+    this.dbContext = dbContext;
+}
+```
+
+Why:
+
+- **Classes stay simple:** the handler knows nothing about connection strings or SQL Server.
+- **One place to change things:** another database means another registration, not edits in
+  every class that touches data.
+- **Testing:** a test can pass a fake instead of a real database (Phase 11).
+- **Lifetime:** one HTTP request gets exactly one `DbContext`, shared by everything in that
+  request, so a cart change and a stock change are saved together.
+
+### 8.2 The container and registrations
+
+Three different things that are easy to mix up:
+
+| Thing | What it is |
+|---|---|
+| `Mercato.Api` | The project; when started it is the running program. |
+| `Program.cs` | A file in that project: the startup instructions, run once from top to bottom. |
+| The container | An object in memory, created by ASP.NET Core from those instructions. |
+
+The container is a lookup table with a factory attached. A **registration** is one row:
+
+| When someone asks for... | ...build it like this | ...and keep it for |
+|---|---|---|
+| `MercatoDbContext` | with SQL Server and the connection string | one HTTP request |
+| `IRequestHandler<GetProductByIdQuery, ProductDto?>` | create a `GetProductByIdHandler` | one HTTP request |
+| `ILogger<T>` | the framework's logger | the whole application |
+
+```csharp
+WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
+
+builder.Services.AddApplication(...);      // builder.Services = the registration list
+builder.Services.AddInfrastructure(...);
+
+WebApplication app = builder.Build();      // the container is created from the list
+
+// app.Services IS the container.
+```
+
+Order of events:
+
+1. `CreateBuilder` creates the registration list (with the framework's own rows).
+2. The `Add...` calls add rows. Nothing is created yet; these are only instructions.
+3. `Build()` turns the list into the container. The list is closed from here.
+4. A request arrives. The container reads the constructor of the class that is needed, builds
+   its dependencies first, then the class itself.
+5. The request ends and the container disposes what it built for that request.
+
+A missing row shows up as `Unable to resolve service for type ...` at runtime.
+
+Picture: `Mercato.Api` is a restaurant, `Program.cs` is the opening routine each morning, the
+container is the storeroom stocked during that routine. During the day whoever needs an
+ingredient takes it from the storeroom instead of going shopping.
+
+### 8.3 The `DependencyInjection` class in each project
+
+The class does not perform dependency injection (the container does). It is only the
+**registration list of one project**: `AddApplication()` adds the Application layer's rows
+(MediatR and the handlers), `AddInfrastructure()` adds the Infrastructure layer's rows (the
+`DbContext`, later the repositories).
+
+It is a separate class per layer so that `Program.cs` does not need to know what is inside each
+layer. There is **one container per running application**, not one per project: Domain,
+Application and Infrastructure are libraries loaded into `Mercato.Api`. `Mercato.Worker` is a
+second application with its own container; it calls the same two methods to fill it.
+
+`Mercato.Api` is the only project that references all layers, which is why it is called the
+**composition root** (TR-05).
+
+### 8.4 What MediatR does
+
+One job: given a message, find the class that handles it and run it.
+
+```csharp
+// The endpoint says WHAT it wants; it never names the handler class.
+ProductDto? product = await sender.Send(new GetProductByIdQuery(id), cancellationToken);
+```
+
+Behind that line MediatR looks at the message type, asks the container for the handler of that
+type, calls its `Handle` method and returns the result.
+
+| | Container | MediatR |
+|---|---|---|
+| Question it answers | "How do I build this object?" | "Which handler belongs to this message?" |
+| Comes from | ASP.NET Core | NuGet package |
+
+Second benefit: every message passes through MediatR, so validation, logging and the transaction
+can be added once (pipeline behaviours, TR-21) and apply to every use case.
+
+MediatR decouples the **endpoints** (Api) from the **handlers** (Application). It does not
+decouple anything from Domain or Infrastructure; other mechanisms do that (8.5).
+
+### 8.5 What keeps the layers apart
+
+| Boundary | Mechanism |
+|---|---|
+| Endpoint (Api) → handler (Application) | MediatR: the endpoint sends a message. |
+| Handler (Application) → database code (Infrastructure) | Interface + container (8.6). |
+| Everything → Domain | Project references: Domain references nothing. |
+
+```
+Endpoint ──MediatR──▶ Handler ──interface + container──▶ Repository ──EF Core──▶ SQL Server
+ (Api)              (Application)                      (Infrastructure)
+                         │
+                         └── calls methods on ──▶ Product, Cart, Order (Domain)
+```
+
+One request, `GET /api/v1/products/{id}`:
+
+1. The request arrives; ASP.NET Core opens a scope (a box for this request's objects).
+2. The endpoint gets MediatR's sender from the container (row added by `AddApplication`).
+3. The endpoint sends `GetProductByIdQuery`; MediatR asks the container for its handler.
+4. The container reads the handler's constructor, builds the database access it asks for (row
+   added by `AddInfrastructure`), then the handler.
+5. The handler runs and returns a DTO.
+6. The response goes out; the scope closes and its objects are disposed.
+
+### 8.6 Why Infrastructure references Application (dependency inversion)
+
+The handler lives in Application and calls database code that lives in Infrastructure, yet
+Application does not reference Infrastructure. The reference points the other way.
+
+```csharp
+// Mercato.Application: the port. Says what is needed, not how. No EF Core here.
+public interface IProductRepository
+{
+    Task<Product?> GetByIdAsync(Guid id, CancellationToken cancellationToken);
+}
+```
+
+```csharp
+// Mercato.Application: the handler asks for the interface only.
+public ChangeProductPriceHandler(IProductRepository productRepository)
+{
+    this.productRepository = productRepository;
+}
+```
+
+```csharp
+// Mercato.Infrastructure: the adapter. It can see the interface because of the reference.
+internal sealed class ProductRepository : IProductRepository
+{
+    // ...loads the product from SQL Server through MercatoDbContext...
+}
+```
+
+```csharp
+// AddInfrastructure(): "when anyone asks for IProductRepository, give them a ProductRepository".
+services.AddScoped<IProductRepository, ProductRepository>();
+```
+
+| Moment | Who knows whom |
+|---|---|
+| Compile time (project references) | Infrastructure knows Application; Application knows nothing about Infrastructure. |
+| Runtime (container) | The handler receives a `ProductRepository` object but holds it as `IProductRepository`. |
+
+```
+Compile time:   Application  ◀── references ──  Infrastructure
+                (interface)                     (implementation)
+
+Runtime:        Handler  ──calls──▶  IProductRepository  ◀──is a──  ProductRepository
+```
+
+Infrastructure references Application for two things: to see the interfaces it implements, and
+to reach Domain through it (the EF Core mappings of Phase 2 need `Product`, `Order`, ...).
+
+**Why it feels backwards:** the intuitive rule is "the caller references the callee" (classic
+layered architecture, where Application references the data layer). Clean Architecture replaces
+it with: **the important code must not depend on the replaceable code.** Business rules are the
+stable, valuable part; the database, Kafka, the payment provider and e-mail are details.
+
+**Socket and plug:** Application defines the socket ("anything plugged in here can load a
+product"). Infrastructure builds a plug that fits. Whoever builds the plug needs the socket's
+specification, not the other way around. The socket does not know what is plugged in: SQL Server
+today, a fake in a test.
+
+**Cost:** one extra interface per repository, and F12 on a call lands on the interface, not on
+the SQL code. Not worth it for a small app. Mercato pays it because Payments, Shipping and
+Notifications are extracted into services (Phases 8-9) and tests run without a database
+(Phase 11).
+
+### 8.7 Vocabulary
+
+| Term | Meaning here |
+|---|---|
+| Dependency | An object a class needs in order to work. |
+| Dependency injection | The class receives its dependencies (constructor) instead of creating them. |
+| Container | The object that builds and hands out dependencies (`app.Services`). |
+| Registration | One rule in the container: which type, how to build it, how long it lives. |
+| Scope / scoped | Lifetime of one HTTP request; one instance per request. |
+| Composition root | The place where all registrations meet: `Program.cs` of Api and Worker. |
+| Mediator | Object that routes a message to its single handler (here: MediatR). |
+| Dependency inversion | The call goes outward (Application → Infrastructure), the reference goes inward. |

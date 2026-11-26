@@ -1,4 +1,6 @@
+using Mercato.Application.Catalog.Products;
 using Mercato.Infrastructure.Persistence;
+using Mercato.Infrastructure.Persistence.Queries;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -22,6 +24,7 @@ public static class DependencyInjection
                                   ?? throw new InvalidOperationException("Connection string 'Mercato' is not configured.");
 
         services.AddDbContext<MercatoDbContext>(options => options.UseSqlServer(connectionString));
+        services.AddScoped<IProductQueries, ProductQueries>();
 
         return services;
     }

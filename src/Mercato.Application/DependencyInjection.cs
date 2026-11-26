@@ -1,0 +1,31 @@
+using Microsoft.Extensions.DependencyInjection;
+
+namespace Mercato.Application;
+
+/// <summary>
+/// Registers everything the Application layer provides. Each composition root (Api, Worker)
+/// calls it once (TR-05).
+/// </summary>
+public static class DependencyInjection
+{
+    public static IServiceCollection AddApplication(this IServiceCollection services, string? mediatRLicenseKey)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+
+        services.AddMediatR(configuration =>
+        {
+            // Scan this project for IRequestHandler classes and register them,
+            // so a new use case needs no registration line.
+            configuration.RegisterServicesFromAssembly(typeof(DependencyInjection).Assembly);
+
+            // The key comes from user-secrets or an environment variable, never from Git (GR-31).
+            // Without a key MediatR still works but logs a licence warning.
+            if (!string.IsNullOrWhiteSpace(mediatRLicenseKey))
+            {
+                configuration.LicenseKey = mediatRLicenseKey;
+            }
+        });
+
+        return services;
+    }
+}
