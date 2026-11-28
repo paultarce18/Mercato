@@ -938,3 +938,320 @@ Notifications are extracted into services (Phases 8-9) and tests run without a d
 | Composition root | The place where all registrations meet: `Program.cs` of Api and Worker. |
 | Mediator | Object that routes a message to its single handler (here: MediatR). |
 | Dependency inversion | The call goes outward (Application → Infrastructure), the reference goes inward. |
+
+---
+
+## 9. async, await, Task and threads, explained on a controller action (Phase 3)
+
+**Question:** In `ProductsController.GetByIdAsync`, what do `async`, `await`, `Task<T>` and
+`ConfigureAwait(false)` do? How does multithreading work here?
+
+```csharp
+public async Task<ActionResult<ProductDto>> GetByIdAsync(Guid productId, CancellationToken cancellationToken)
+{
+    ProductDto? product = await sender.Send(new GetProductByIdQuery(productId), cancellationToken)
+        .ConfigureAwait(false);
+
+    if (product is null)
+    {
+        return NotFound();
+    }
+
+    return Ok(product);
+}
+```
+
+**Short answer:** the method spends almost all its time waiting for SQL Server. `await` gives
+the thread back to the thread pool during that wait, so a few threads can serve many requests.
+Async is about **not blocking while waiting**; it is not about running things in parallel.
+
+### 9.1 The picture: a waiter in a restaurant
+
+- **Synchronous waiter:** takes the order, walks to the kitchen and stands there until the food
+  is ready. One table at a time; 100 tables need 100 waiters, most of them standing around.
+- **Asynchronous waiter:** takes the order, hands the kitchen a ticket and serves other tables.
+  When the kitchen rings the bell, any free waiter brings the plate. Five waiters handle 100
+  tables.
+
+| Restaurant | API |
+|---|---|
+| Waiter | Thread (from the thread pool) |
+| Table | HTTP request |
+| Kitchen | Database (or any other I/O: HTTP call, file) |
+| Kitchen ticket | `Task` |
+| Customer leaves early | `CancellationToken` is cancelled |
+
+### 9.2 The four pieces
+
+| Piece | Meaning |
+|---|---|
+| `Task<T>` | A promise: "a `T` will arrive later". `sender.Send(...)` returns the task at once, while the work is still running. `Task` without `<T>` means "will finish later, no result". |
+| `await` | "Continue here when the task is done; meanwhile free the thread." It also unwraps the task: `product` receives the value. |
+| `async` | A marker on the method. It allows `await` inside and lets the compiler split the method into "before the await" and "after". It starts no thread and runs nothing in the background. |
+| `async Task<ActionResult<ProductDto>>` | Because the method pauses, it can only promise its own result, so it returns a task to its caller (the framework), which awaits it the same way. |
+
+### 9.3 The method step by step
+
+1. A request arrives. The thread pool assigns **thread A**.
+2. Thread A runs the method, calls `Send`, the handler runs, and EF Core sends the SQL over the
+   network.
+3. Nothing is left to compute. `await` returns thread A to the pool. **No thread works on this
+   request now**; the operating system waits for network data. Thread A serves another request.
+4. SQL Server answers. The operating system signals it and the pool assigns a free thread,
+   possibly **thread B**, to continue right after the `await`.
+5. Thread B stores the result in `product`, runs the `if`, returns `Ok(product)`; the response
+   goes out.
+
+One request may start on one thread and finish on another. That is normal.
+
+### 9.4 Async is not multithreading
+
+| | What it means | Example |
+|---|---|---|
+| Asynchronous | One job that holds no thread while it waits for I/O. | This action: one request, one query, zero threads during the wait. |
+| Parallel / multithreaded | Several threads computing at the same time, to use more CPU cores. | Resizing 1,000 images on 8 cores. |
+
+Nothing in the action runs in parallel; its steps still run strictly one after the other. Async
+only makes the waiting cheap. The multithreading that exists is in the server: many requests are
+handled at once by the pool's threads, and async lets a few threads be enough.
+
+### 9.5 `ConfigureAwait(false)`
+
+After an `await` the code continues on some thread. By default .NET tries to return to the
+"context" it started in. That matters in desktop apps: after loading data, the code must be back
+on the UI thread to update a text box.
+
+`ConfigureAwait(false)` says "continue on any free thread". It avoids an unnecessary hop and
+prevents a classic deadlock in older frameworks. ASP.NET Core has no such context, so in a
+controller it changes nothing in practice; it is written because GeneralRules §6 requires it in
+library code and the analyzer (CA2007) enforces it across the solution.
+
+### 9.6 `CancellationToken`
+
+The customer leaves before the food is ready, so the waiter tells the kitchen to stop cooking.
+When the browser closes the connection, the framework cancels the token; it travels through
+`Send` down to EF Core and the SQL query is aborted. That is why the token is passed along at
+every level.
+
+### 9.7 Rules to memorise
+
+- **Await all the way:** a method that calls something async awaits it and becomes `async Task`
+  itself, up to the controller.
+- **Never `.Result` or `.Wait()`:** that is the waiter standing in the kitchen after all. It
+  blocks the thread and can deadlock.
+- **Never `async void`:** nobody holds the task, so exceptions are lost (GeneralRules T-06).
+- **`Async` suffix** on methods that return a task, so callers see that they must await.
+- **Async is for waiting (I/O), not for heavy computing.** It does not make a calculation faster.
+- **Passing a task on:** `GetProductByIdHandler.Handle` has no `async` and no `await`; it returns
+  the task it got from `IProductQueries`. Allowed when a method does nothing after the call.
+
+### 9.8 Vocabulary
+
+| Term | Meaning here |
+|---|---|
+| Thread | A worker that executes code; expensive, so there are few. |
+| Thread pool | The shared set of threads that ASP.NET Core uses to serve requests. |
+| I/O | Work done outside the process: database, network, disk. Mostly waiting. |
+| Task | Object representing an operation that completes later, with or without a result. |
+| Blocking | A thread waits and does nothing else (what async avoids). |
+| Continuation | The part of a method after an `await`, run when the task completes. |
+| Synchronization context | The "place" code must return to after an await (UI thread); absent in ASP.NET Core. |
+
+---
+
+## 10. Concurrency: many requests, one database (Phase 3)
+
+**Question:** Is there multithreading in the API? What happens when two clients, or a hundred,
+change the same row at the same time? Does the DI scope prevent that?
+
+**Short answer:** inside one request nothing runs in parallel, but the server handles many
+requests at once on different threads. The scope only gives each request its own `DbContext`;
+it does not stop two requests from changing the same row. That protection must live in the
+database: `rowversion`, unique indexes and transactions.
+
+### 10.1 Two levels
+
+| Level | Multithreaded? | What happens |
+|---|---|---|
+| Inside one request | No | Steps run one after the other; during the database wait no thread works on it (section 9). |
+| The server as a whole | Yes | Many requests are in progress at once on thread-pool threads. ASP.NET Core does this; no code of ours. |
+
+Async adds no parallelism. It stops threads from being wasted on waiting: with 8 threads and
+200 simultaneous requests of 50 ms each, blocking code serves 8 at a time while 192 queue;
+async code starts all 200 almost at once because each thread is busy for well under a
+millisecond per request.
+
+| Word | Meaning |
+|---|---|
+| Asynchronous | Do not hold a thread while waiting. |
+| Concurrent | Several things in progress at the same time (200 requests on 8 threads). |
+| Parallel | Several things executing at the same instant on different cores. |
+
+Mercato is asynchronous inside each request and concurrent across requests. The hard problems
+come from the concurrency, not from async.
+
+### 10.2 What the scope does and does not do
+
+A `DbContext` is not thread-safe, so it is registered as scoped: every request gets its own and
+parallel requests never share one. Each request therefore loads **its own copy** of a row and
+can change that copy freely. The database is the only thing the requests share.
+
+### 10.3 The lost update
+
+Ana and Bob both want the last mouse:
+
+```
+Time   Ana's request (own DbContext)        Bob's request (own DbContext)        Database row
+1      reads: available = 1                                                      1
+2                                           reads: available = 1                 1
+3      holds 1 → saves                                                           0
+4                                           holds 1 → saves                      0   ← 2 holds on 1 unit
+```
+
+Both passed the check because both read before either saved.
+
+### 10.4 Optimistic concurrency with `rowversion`
+
+`InventoryItem` has a `rowversion` column (TR-43). SQL Server changes it on every update of the
+row, and EF Core adds it to every save:
+
+```sql
+UPDATE inventory.InventoryItems
+SET    ...
+WHERE  Id = @id AND RowVersion = @versionIRead   -- only if nobody changed it since I read it
+```
+
+Ana's save matches and updates 1 row. Bob's save matches 0 rows, so EF Core throws
+`DbUpdateConcurrencyException`; the handler reloads, runs the domain check again, sees 0
+available and Bob gets "out of stock" (FR-IN-04).
+
+*Optimistic* = assume conflicts are rare, read without locking, detect the conflict when saving.
+*Pessimistic* = lock the row when reading so the second request waits; safe, but slower and it
+can deadlock. Mercato does not use it.
+
+### 10.5 A hundred clients on five units
+
+Round 1: all 100 read "5 available", one save wins, 99 retry. Round 2: 99 read "4", one wins.
+This continues until the stock is 0; everyone who reloads after that is refused by the domain
+rule. Exactly 5 customers get a unit. The cost is wasted work in retries, which is acceptable
+for a normal shop. Stronger options for a flash sale:
+
+| Technique | Idea |
+|---|---|
+| Atomic update | Check and change in one statement: `UPDATE ... SET Reserved = Reserved + 1 WHERE Id = @id AND OnHand - Reserved >= 1` (TR-43). No read-then-write gap. |
+| Queue | Requests for one product are processed one by one (Kafka partition per product, Phase 8). |
+| Distributed lock | Redis lock per product (Phase 10). |
+
+### 10.6 Transactions
+
+A transaction is a group of changes treated as one unit: all are saved, or none. Checkout
+inserts the order, marks the cart checked out and converts the stock holds; if the last step
+fails, the first two are rolled back.
+
+```sql
+BEGIN TRANSACTION;
+    INSERT INTO ordering.Orders ...;
+    UPDATE ordering.Carts ...;
+    UPDATE inventory.InventoryItems ...;
+COMMIT;      -- on an error: ROLLBACK, nothing is saved
+```
+
+It also gives isolation (others do not see half-finished changes) and durability (committed
+changes survive a crash). One `SaveChangesAsync` wraps all pending changes in a transaction
+automatically, which is why a handler changes several aggregates and saves once at the end.
+
+### 10.7 Which protection where
+
+| Situation | Protection |
+|---|---|
+| Stock (`InventoryItem`) | `rowversion`: the second writer fails and retries. |
+| Two active carts for one customer (double click) | Filtered unique index: the second insert is rejected. |
+| Same SKU twice for one vendor | Unique index. |
+| Two payments for one order | Unique index (ADR-021). |
+| Two admins edit the same vendor name | None: the last save wins; no money or stock is lost. |
+
+**Rule:** a check in C# ("is stock available?") is never enough under concurrency, because
+another request can change the data between the read and the save. Any rule that must hold when
+two requests race needs a guard in the database itself.
+
+Other places where things run at the same time: the Worker's background services (outbox
+publisher, hold-expiry job, Kafka consumers; Phase 8) and two Worker replicas, where a Redis
+lock makes a job run once (TR-35, Phase 13).
+
+---
+
+## 11. Reading an EF Core configuration: schema, Property, Navigation, HasIndex (Phase 3)
+
+**Question:** What is `catalog` in `catalog.Products`? What is the difference between
+`builder.Property`, `builder.Navigation` and `builder.HasIndex`? Why does `CustomerId` have an
+index but no foreign key, and what does `UsePropertyAccessMode(PropertyAccessMode.Field)` do?
+
+### 11.1 Schema
+
+`catalog` is a **schema**: a named folder inside the database that groups tables.
+
+```
+Server  →  Database (mercato)  →  Schema (catalog)  →  Table (Products)  →  Columns and rows
+```
+
+Without a schema SQL Server uses the default, `dbo`. Mercato has one schema per module (TR-41):
+`catalog`, `inventory`, `ordering`, `payments`, `shipping`, `notifications`. It shows which
+module owns a table, and extracting a module later is a schema move. Naming trap: in the SQL
+standard "catalog" can mean the database itself; here it is only the name of one schema.
+
+### 11.2 Property vs Navigation vs HasIndex
+
+The question to ask: what does the lambda point at?
+
+| Method | Points at | Configures |
+|---|---|---|
+| `builder.Property(...)` | A simple value: `string`, `Guid`, `int`, `bool`, `decimal`, enum | One column: `NOT NULL`, length, type, conversion. |
+| `builder.Navigation(...)` | Another object or a collection of objects | The link to those objects. Only fine-tunes a link defined by `HasMany` / `HasOne` / `OwnsOne`. |
+| `builder.HasIndex(...)` | One or more columns | An index on the table; nothing changes in the C# class. |
+
+```csharp
+builder.Property(order => order.CustomerId).IsRequired();        // the CustomerId column is NOT NULL
+builder.HasIndex(order => order.CustomerId);                     // an index on that column
+builder.Navigation(order => order.ShippingAddress).IsRequired(); // the address object must exist
+builder.Navigation(order => order.VendorOrders)                  // how EF fills the child list
+    .UsePropertyAccessMode(PropertyAccessMode.Field);
+```
+
+`ShippingAddress` is stored as columns of `Orders`, but to EF Core it is still a navigation
+because it is an object, not a single value.
+
+### 11.3 An id without a foreign key, plus a hand-written index
+
+| | `Products.VendorId` | `Orders.CustomerId` |
+|---|---|---|
+| Module | Same (Catalog → Catalog) | Different (Ordering → Identity) |
+| Foreign key | Yes | No |
+| Database checks that the id exists | Yes | No |
+
+`CustomerId` is just a GUID; the database would accept any value. Correctness comes from the
+code: the id is taken from the logged-in user (Phase 4). The foreign key is left out on purpose
+(TR-12): it would tie two modules together in the database and block moving one of them out.
+
+The index serves the "my orders" query (FR-OR-04): with 1,000,000 orders and 12 for Ana,
+`WHERE CustomerId = @id` reads 12 rows instead of 1,000,000. It is written by hand because EF
+Core creates an index automatically only for foreign-key columns, and this is not one.
+
+### 11.4 `UsePropertyAccessMode(PropertyAccessMode.Field)`
+
+```csharp
+// Order.cs
+private readonly List<VendorOrder> vendorOrders = [];                                         // the real list
+public IReadOnlyCollection<VendorOrder> VendorOrders => vendorOrders.AsReadOnly();            // read-only view
+```
+
+The property is read-only so that only `Order.Place(...)` can create vendor orders and keep the
+total correct; `order.VendorOrders.Add(...)` does not compile. But EF Core must put the loaded
+rows somewhere when it reads an order. The setting tells it to skip the property and fill the
+private field behind it, found by naming convention (`VendorOrders` → `vendorOrders`).
+
+```
+Your code:   order.VendorOrders   → can only read            (rules stay protected)
+EF Core:     order.vendorOrders   → fills it when loading    (data still gets in)
+```
+
+The same line exists for `cart.Items`, `inventoryItem.Holds` and `vendorOrder.Items`.
