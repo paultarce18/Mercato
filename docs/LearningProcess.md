@@ -1255,3 +1255,128 @@ EF Core:     order.vendorOrders   → fills it when loading    (data still gets 
 ```
 
 The same line exists for `cart.Items`, `inventoryItem.Holds` and `vendorOrder.Items`.
+
+---
+
+## 12. Repositories in practice, and why reads use query ports instead (Phase 3)
+
+**Question:** What is a repository, why do we need it, and is it similar to a DTO? Does
+`categoryRepository.Add(category)` touch SQL? Why do products use `IProductQueries` and not a
+repository?
+
+**Short answer:** a DTO is **data**, a repository is a **service**. The repository stores and
+loads aggregates so that the handler does not know about the database; it does not avoid the
+database. `Add` only records a pending change in memory; the SQL runs at `SaveChangesAsync`.
+Every **write** goes through a repository, every **read** through a query port; a module gets
+whichever its use cases need. Section 7 has the first, theoretical version of this topic.
+
+### 12.1 DTO vs repository
+
+| | DTO | Repository |
+|---|---|---|
+| What it is | A plain data shape with no behaviour | An object that loads and stores aggregates |
+| Its job | Carry data out of (or into) the application | Hide the database from the use case |
+| Example | `ProductDto` | `ICategoryRepository` |
+| Used on | Mostly the read side, and at the API boundary | The write side |
+
+### 12.2 What a repository is and why
+
+A repository makes the database look like an in-memory collection of one kind of aggregate.
+
+**Library desk:** you ask the librarian for a book by its number and hand books back at the
+desk. You never walk into the storage rooms; if the library reorganises its shelves, nothing
+changes for you.
+
+Why:
+
+1. **Application must not depend on the database.** The interface is the socket, the EF Core
+   class in Infrastructure is the plug (section 8.6).
+2. **Handlers read like the business:** `categoryRepository.Add(category)`, no EF details.
+3. **Loading rules live in one place:** "a cart is always loaded with its items" is written once.
+4. **Testing:** a test gives the handler a fake repository (Phase 11).
+
+### 12.3 `Add` does not run SQL
+
+```
+categoryRepository.Add(category);            → EF Core notes: "this category is new"     (memory only)
+await unitOfWork.SaveChangesAsync(...);      → INSERT INTO catalog.Categories ...        (SQL runs here)
+```
+
+A breakpoint after `Add` shows no row in SSMS yet. In the end the data does reach SQL Server
+through the repository, and that is intended: the point is not "no SQL" but that the SQL
+knowledge sits in one layer.
+
+| | Knows |
+|---|---|
+| `CreateCategoryHandler` (Application) | "There is something that stores categories." Nothing about EF Core, tables or SQL Server. |
+| `CategoryRepository` (Infrastructure) | Everything: `DbContext`, the `Categories` set, the `catalog.Categories` table. |
+
+Swap SQL Server for PostgreSQL, or for a fake list in a test, and the handler does not change.
+
+### 12.4 The two write patterns
+
+Create (step 3, `CreateCategoryHandler`):
+
+```csharp
+Category category = Category.Create(request.Name);   // the domain creates and checks its rules
+categoryRepository.Add(category);                    // the repository stores (in memory)
+await unitOfWork.SaveChangesAsync(cancellationToken).ConfigureAwait(false);   // written here (ADR-029)
+```
+
+Change something that exists: **load, change, save**.
+
+```csharp
+// Load the whole aggregate through the repository.
+Product? product = await productRepository.GetByIdAsync(request.ProductId, cancellationToken).ConfigureAwait(false);
+
+// Change it through its own domain method, which checks the rules.
+product.ChangePrice(newPrice);
+
+// Save. EF Core noticed the change by itself; no "Update" call is needed.
+await unitOfWork.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+```
+
+Rules in Mercato:
+
+- **One repository per aggregate root** (TR-13): `ICartRepository` exists, `ICartItemRepository`
+  does not.
+- **It returns the whole aggregate**, with its children, ready for the domain rules.
+- **Only the methods a handler really calls** (K-04): `ICategoryRepository` starts with `Add`.
+- **It never saves.** Saving is the unit of work's job, so several repositories take part in one
+  transaction (checkout touches cart, order and stock).
+
+### 12.5 Why reads use a query port
+
+| | Repository (writes) | Queries (reads) |
+|---|---|---|
+| Returns | The full aggregate (`Product`) with its rules and methods | A DTO with just the columns to show |
+| EF Core tracks it for changes | Yes, so a later save picks up the changes | No, nothing will be saved |
+| Used when | Something is about to change | Something is only displayed |
+
+Loading a tracked `Product` aggregate only to copy it into a DTO would be work for nothing; the
+query fills the DTO straight from SQL (ADR-028). Products have only `IProductQueries` so far
+because they have only been read; categories have only a repository because their one use case
+is a write. Later both exist side by side:
+
+```
+Catalog/Products/
+├─ IProductQueries       → GetByIdAsync, ListAsync     returns ProductDto      (reads)
+└─ IProductRepository    → GetByIdAsync, Add           returns Product         (writes)
+```
+
+```
+Write side:  command → handler → repository  → aggregate (rules) → save
+Read side:   query   → handler → query port  → DTO straight from SQL
+```
+
+This split of reads and writes is the CQRS of TR-20.
+
+### 12.6 Vocabulary
+
+| Term | Meaning here |
+|---|---|
+| Repository | Port and adapter that load and store whole aggregates of one root type (write side). |
+| Query port | Read interface per module area (`IProductQueries`), implemented with EF projections. |
+| Change tracker | EF Core's in-memory list of loaded and new objects and what changed in them. |
+| Unit of work | Writes all tracked changes in one transaction (`IUnitOfWork.SaveChangesAsync`). |
+| CQRS | Commands (writes) and queries (reads) are separate messages with separate paths. |
