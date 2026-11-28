@@ -1,3 +1,4 @@
+using Mercato.Api.ErrorHandling;
 using Mercato.Application;
 using Mercato.Infrastructure;
 using Mercato.Infrastructure.Persistence;
@@ -8,6 +9,8 @@ WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 
 // Services (Phase 3 adds Application/Infrastructure registrations, versioning, middleware).
 builder.Services.AddOpenApi();
+builder.Services.AddProblemDetails(); // The standard JSON error format (RFC 9457).
+builder.Services.AddExceptionHandler<GlobalExceptionHandler>(); // Our class that maps exceptions to it (TR-22).
 builder.Services.AddInfrastructure(builder.Configuration);
 builder.Services.AddControllers(); // Finds the controller classes in this project.
 // Application layer: MediatR and (later) validators and behaviours.
@@ -16,6 +19,9 @@ builder.Services.AddApplication(builder.Configuration["MediatR:LicenseKey"]);
 WebApplication app = builder.Build();
 
 // HTTP request pipeline.
+// Must come first: it wraps everything below, so any exception thrown later ends up in GlobalExceptionHandler.
+app.UseExceptionHandler();
+
 if (app.Environment.IsDevelopment())
 {
     app.MapOpenApi();
