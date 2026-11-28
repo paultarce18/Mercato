@@ -1,3 +1,5 @@
+using FluentValidation;
+using Mercato.Application.Common.Behaviours;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Mercato.Application;
@@ -18,6 +20,9 @@ public static class DependencyInjection
             // so a new use case needs no registration line.
             configuration.RegisterServicesFromAssembly(typeof(DependencyInjection).Assembly);
 
+            // Wrap every handler in the validation step. <,> means "for any request and response type".
+            configuration.AddOpenBehavior(typeof(ValidationBehaviour<,>));
+
             // The key comes from user-secrets or an environment variable, never from Git (GR-31).
             // Without a key MediatR still works but logs a licence warning.
             if (!string.IsNullOrWhiteSpace(mediatRLicenseKey))
@@ -25,6 +30,10 @@ public static class DependencyInjection
                 configuration.LicenseKey = mediatRLicenseKey;
             }
         });
+
+        // Find every AbstractValidator class in this project and register it.
+        services.AddValidatorsFromAssembly(typeof(DependencyInjection).Assembly);
+
 
         return services;
     }

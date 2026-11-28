@@ -1,3 +1,4 @@
+using FluentValidation;
 using Mercato.Domain.Common;
 using Mercato.Domain.Inventory;
 using Mercato.Domain.Ordering.Exceptions;
@@ -28,6 +29,29 @@ internal sealed class GlobalExceptionHandler : IExceptionHandler
         Exception exception,
         CancellationToken cancellationToken)
     {
+        // Bad input is the client's mistake: 400 with the messages grouped per field.
+        if (exception is ValidationException validationException)
+        {
+            logger.LogWarning("Validation failed while processing {RequestPath}", httpContext.Request.Path);
+
+            httpContext.Response.StatusCode = StatusCodes.Status400BadRequest;
+
+            // Field name -> all messages for that field, e.g. "Name": ["'Name' must not be empty."].
+            Dictionary<string, string[]> errors = validationException.Errors
+                .GroupBy(failure => failure.PropertyName)
+                .ToDictionary(
+                    group => group.Key,
+                    group => group.Select(failure => failure.ErrorMessage).ToArray());
+
+            return await problemDetailsService.TryWriteAsync(new ProblemDetailsContext
+            {
+                HttpContext = httpContext,
+                ProblemDetails = new ValidationProblemDetails(errors) { Status = StatusCodes.Status400BadRequest },
+                Exception = exception,
+            }).ConfigureAwait(false);
+        }
+
+
         // Decide the status code from the exception type (ARCHITECTURE.md §9).
         int statusCode = exception switch
         {
