@@ -4,4 +4,8 @@
 GET {{Mercato.Api_HostAddress}}/openapi/v1.json
 Accept: application/json
 
-###
+### Create a category: expect 201 and a GUID
+POST {{Mercato.Api_HostAddress}}/api/v1/categories
+Content-Type: application/json
+
+{ "name": "Garden" }

@@ -29,7 +29,7 @@ app.MapControllers();
 if (app.Environment.IsDevelopment())
 {
     // Startup code runs outside any request, so there is no scope yet; create one to resolve the scoped DbContext.
-    using IServiceScope scope = app.Services.CreateScope();
+    using IServiceScope scope = app.Services.CreateScope(); // The scope only guarantees that two requests never share the same DbContext object in memory
     MercatoDbContext db = scope.ServiceProvider.GetRequiredService<MercatoDbContext>();
     await db.Database.MigrateAsync().ConfigureAwait(false); // Creates the database if missing, then runs any migrations not yet applied.
     await DevelopmentDataSeeder.SeedAsync(db).ConfigureAwait(false); // Inserts demo vendors, categories, products and stock (skipped if already seeded).

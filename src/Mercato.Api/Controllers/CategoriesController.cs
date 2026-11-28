@@ -1,0 +1,34 @@
+using MediatR;
+using Mercato.Application.Catalog.Categories.CreateCategory;
+using Microsoft.AspNetCore.Mvc;
+
+namespace Mercato.Api.Controllers;
+
+/// <summary>
+/// HTTP entry point for categories (FR-CT-06).
+/// </summary>
+[ApiController]
+[Route("api/v1/categories")]
+public sealed class CategoriesController : ControllerBase
+{
+    private readonly ISender sender;
+
+    public CategoriesController(ISender sender)
+    {
+        this.sender = sender;
+    }
+
+    /// <summary>Creates a category and returns its id.</summary>
+    [HttpPost]
+    [ProducesResponseType<Guid>(StatusCodes.Status201Created)]
+    public async Task<ActionResult<Guid>> CreateAsync(CreateCategoryRequest request, CancellationToken cancellationToken)
+    {
+        // [ApiController] fills "request" from the JSON body because it is a complex type.
+        Guid categoryId = await sender.Send(new CreateCategoryCommand(request.Name), cancellationToken)
+            .ConfigureAwait(false);
+
+        // 201 Created, with the address of the new resource in the Location header.
+        // (The GET for one category is added in step 8.)
+        return Created($"/api/v1/categories/{categoryId}", categoryId);
+    }
+}

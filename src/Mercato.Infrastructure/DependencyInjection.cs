@@ -1,6 +1,9 @@
+using Mercato.Application.Catalog.Categories;
 using Mercato.Application.Catalog.Products;
+using Mercato.Application.Common.Abstractions;
 using Mercato.Infrastructure.Persistence;
 using Mercato.Infrastructure.Persistence.Queries;
+using Mercato.Infrastructure.Persistence.Repositories;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -25,6 +28,12 @@ public static class DependencyInjection
 
         services.AddDbContext<MercatoDbContext>(options => options.UseSqlServer(connectionString));
         services.AddScoped<IProductQueries, ProductQueries>();
+        // Write side: repositories, and the unit of work that saves their changes.
+        services.AddScoped<ICategoryRepository, CategoryRepository>();
+
+        // The unit of work IS the request's DbContext: the same object the repositories use,
+        // so one save writes everything they changed.
+        services.AddScoped<IUnitOfWork>(provider => provider.GetRequiredService<MercatoDbContext>());
 
         return services;
     }

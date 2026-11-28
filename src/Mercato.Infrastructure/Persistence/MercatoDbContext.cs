@@ -1,3 +1,4 @@
+using Mercato.Application.Common.Abstractions;
 using Mercato.Domain.Catalog;
 using Mercato.Domain.Common;
 using Mercato.Domain.Inventory;
@@ -15,7 +16,7 @@ namespace Mercato.Infrastructure.Persistence;
 /// in one transaction. It exposes one <see cref="DbSet{TEntity}"/> per aggregate root (TR-13);
 /// child entities such as cart items are reached through their root and have no DbSet of their own.
 /// </summary>
-public sealed class MercatoDbContext : DbContext
+public sealed class MercatoDbContext : DbContext, IUnitOfWork
 {
     /// <summary>
     /// The options carry the connection string and the SQL Server provider. They are supplied by

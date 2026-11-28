@@ -18,7 +18,11 @@ public sealed class ProductsController : ControllerBase
     {
         this.sender = sender;
     }
-
+    //Asynchronous waiter: takes your order, hands the kitchen a ticket and goes to serve other tables. When the kitchen rings the bell, any free waiter picks up the plate and brings it to you. Five waiters handle 100 tables.
+    //await means "continue here when the ticket is done; meanwhile, free the thread." This is the moment the waiter walks away from the kitchen. The line ProductDto? product = await ... unwraps the ticket: when the task completes, product receives the value.
+    //Task<T> is the kitchen ticket. It is a promise: "a T will arrive later." sender.Send(...) does not return a product; it returns a Task<ProductDto?> immediately, while the work is still running. Task without <T> means "this will finish later, with no result".
+    //Async only makes the waiting cheap. The multithreading that does exist is in the server: many requests are handled at once by the pool's threads, and async lets a few threads be enough.
+    //CancellationToken - In the restaurant: the customer leaves before the food is ready, so the waiter tells the kitchen to stop cooking. If the browser closes the connection, the framework cancels the token, it travels through Send down to EF Core, and the SQL query is aborted instead of running for nobody. That is why we pass it along at every level
     /// <summary>Returns one active product.</summary>
     [HttpGet("{productId:guid}")]
     [ProducesResponseType<ProductDto>(StatusCodes.Status200OK)]
@@ -27,7 +31,7 @@ public sealed class ProductsController : ControllerBase
     {
         // The controller does not know which class handles the query; MediatR finds it.
         ProductDto? product = await sender.Send(new GetProductByIdQuery(productId), cancellationToken)
-            .ConfigureAwait(false);
+            .ConfigureAwait(false);  //says: "I don't need that; continue on any free thread." It avoids an unnecessary hop and prevents a classic deadlock in older frameworks.
 
         if (product is null)
         {
