@@ -21,6 +21,7 @@ public static class DependencyInjection
             configuration.RegisterServicesFromAssembly(typeof(DependencyInjection).Assembly);
 
             // Wrap every handler in the validation step. <,> means "for any request and response type".
+            configuration.AddOpenBehavior(typeof(LoggingBehaviour<,>));
             configuration.AddOpenBehavior(typeof(ValidationBehaviour<,>));
 
             // The key comes from user-secrets or an environment variable, never from Git (GR-31).
@@ -34,6 +35,8 @@ public static class DependencyInjection
         // Find every AbstractValidator class in this project and register it.
         services.AddValidatorsFromAssembly(typeof(DependencyInjection).Assembly);
 
+        // The clock every class asks for instead of calling DateTime.UtcNow (GeneralRules §6, BR-14).
+        services.AddSingleton(TimeProvider.System);
 
         return services;
     }

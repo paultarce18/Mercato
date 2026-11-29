@@ -37,7 +37,7 @@ internal sealed class GlobalExceptionHandler : IExceptionHandler
             httpContext.Response.StatusCode = StatusCodes.Status400BadRequest;
 
             // Field name -> all messages for that field, e.g. "Name": ["'Name' must not be empty."].
-            Dictionary<string, string[]> errors = validationException.Errors
+            var errors = validationException.Errors
                 .GroupBy(failure => failure.PropertyName)
                 .ToDictionary(
                     group => group.Key,
