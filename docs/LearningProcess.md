@@ -1713,7 +1713,7 @@ something meant for the business.
 ```csharp
 private readonly ILogger<CreateCategoryHandler> logger;   // injected like any other dependency
 
-logger.LogInformation("Category {CategoryId} created with name {CategoryName}", category.Id, category.Name);
+logger.LogInformation("Category {CategoryId} created", category.Id);   // identifier only
 ```
 
 Because of the first two rows most handlers need no logging code at all.
@@ -1729,6 +1729,33 @@ and no `try { } catch { log }` in handlers, because exceptions travel to the glo
 | Warning | Unexpected but handled: validation failure, business rule violation, retry. |
 | Error | The operation failed, the process is healthy. |
 | Critical | The process cannot continue. |
+
+**Identifiers, not payloads** (GeneralRules §8). The first version of this line also logged the
+category name; it was removed because the name is payload.
+
+| Kind of data | Examples | In logs? |
+|---|---|---|
+| Secrets | Passwords, tokens, API keys, card numbers | Never |
+| Personal data | Customer name, e-mail, address, phone, IP address | Never; log the `UserId` |
+| Business reference data | Category name, product name, SKU | Not sensitive, but still left out |
+
+Why ids only, even for harmless data: one simple habit cannot go wrong, while "names are fine
+when not personal" fails the day someone logs `customer.Name` by reflex; free text is user input
+(log injection, unlimited length) and can contain personal data anyway ("Gifts for Anna
+Müller"); logs have weaker access control and longer retention than the database, and under
+GDPR personal data in logs must be found and deleted on request. Whoever needs the name looks
+it up by id in the database.
+
+**Behaviour order is behaviour.** `AddOpenBehavior` calls run in the order they are added:
+`LoggingBehaviour` first (outer), `ValidationBehaviour` second (inner). Registered the other way
+round, a validation failure threw before the logging behaviour ran, so "Handling ..." was
+missing from the log for invalid requests; reading the log is how that was found. A failed use
+case shows "Handling" but no "Handled" line.
+
+**CA1873** ("evaluation of this argument may be expensive if logging is disabled"): log
+arguments are computed even when the level is off. For expensive arguments guard the call with
+`logger.IsEnabled(level)` or use source-generated `LoggerMessage` methods; for cheap values the
+guard is noise, so the rule is switched off in `.editorconfig` with a justification, like CA1848.
 
 ### 15.5 Reading the output of one request
 
