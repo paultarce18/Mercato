@@ -1,3 +1,4 @@
+using Asp.Versioning;
 using MediatR;
 using Mercato.Application.Catalog.Categories.CreateCategory;
 using Microsoft.AspNetCore.Mvc;
@@ -8,7 +9,8 @@ namespace Mercato.Api.Controllers;
 /// HTTP entry point for categories (FR-CT-06).
 /// </summary>
 [ApiController]
-[Route("api/v1/categories")]
+[ApiVersion("1.0")]
+[Route("api/v{version:apiVersion}/categories")] // {version:apiVersion} is filled from the URL: /api/v1/categories.
 public sealed class CategoriesController : ControllerBase
 {
     private readonly ISender sender;

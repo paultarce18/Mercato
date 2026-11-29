@@ -1506,3 +1506,139 @@ after about 20 seconds and closes the connection; ASP.NET Core then cancels the 
 | Scalar / Swagger UI | Web pages that display an OpenAPI document and send test requests. |
 | Launch profile | A named set of start-up settings in `launchSettings.json` (URLs, environment, browser). |
 | Tracepoint | A breakpoint that logs a message and continues instead of pausing. |
+
+---
+
+## 14. API versioning: what, why and how it is used later (Phase 3)
+
+**Question:** What is API versioning, why do we need it, and how will it be used in the future?
+
+**Short answer:** an API is a promise to its clients. Versioning lets the promise change without
+breaking the clients that rely on the old one: the change is published as a new version and
+both run side by side until the old clients have moved. Most changes need no new version; only
+**breaking** changes do.
+
+### 14.1 Why: you do not control when clients update
+
+Inside one program a rename is safe: the compiler shows every place that breaks. The callers of
+an API are separate programs, updated on their own schedule:
+
+- the Angular app cached in a customer's browser from last week;
+- a mobile app not updated for six months;
+- from Phase 8, the Payments and Shipping services, deployed separately from the API;
+- external parties, such as a vendor's own system.
+
+Example. `GET /api/v1/products/{id}` returns `"price": 25.00`. Later the price should be an
+object (`"price": { "amount": 25.00, "currency": "EUR", "discountedAmount": 19.99 }`). Every
+existing client reads `price` as a number and breaks the moment that is deployed. With
+versioning the old shape stays at `/api/v1/...`, the new one appears at `/api/v2/...`, and each
+client switches when it is ready.
+
+### 14.2 What needs a new version
+
+| Change | New version? |
+|---|---|
+| Add a new endpoint | No |
+| Add an optional field to a request | No |
+| Add a field to a response | No (clients ignore what they do not know) |
+| Remove or rename a field | **Yes** |
+| Change a field's type or meaning | **Yes** |
+| Make an optional input required | **Yes** |
+| Change the URL or the status codes of an endpoint | **Yes** |
+
+Add freely within v1; only a breaking change creates v2. A well-run API has few versions.
+
+### 14.3 Where the version can travel
+
+| Style | Example | Trade-off |
+|---|---|---|
+| URL segment (Mercato, TR-23) | `/api/v1/products` | Visible, easy to route in a gateway and to try in a browser; the URL of a resource changes between versions. |
+| Query string | `/api/products?api-version=1.0` | URL path stays stable; easy to forget. |
+| Header | `X-Api-Version: 1.0` | Clean URLs; invisible, harder to test by hand. |
+| Media type | `Accept: application/json;v=1.0` | Closest to REST theory; least convenient. |
+
+### 14.4 What is set up in Mercato
+
+Package `Asp.Versioning.OpenApi` (brings `Asp.Versioning.Mvc` and its API explorer).
+
+```csharp
+builder.Services
+    .AddApiVersioning(options =>
+    {
+        options.ApiVersionReader = new UrlSegmentApiVersionReader(); // version from the URL; default is 1.0
+        options.ReportApiVersions = true;                            // header api-supported-versions
+    })
+    .AddMvc()                                                        // controllers
+    .AddApiExplorer(options =>
+    {
+        options.GroupNameFormat = "'v'VVV";                          // 1.0 → "v1" (document name)
+        options.SubstituteApiVersionInUrl = true;                    // show /api/v1/... in the document
+    })
+    .AddOpenApi();                                                   // one OpenAPI document per version
+
+app.MapOpenApi().WithDocumentPerVersion();                           // /openapi/v1.json, later v2.json
+```
+
+```csharp
+[ApiController]
+[ApiVersion("1.0")]
+[Route("api/v{version:apiVersion}/products")]
+public sealed class ProductsController : ControllerBase
+```
+
+| Piece | Purpose |
+|---|---|
+| `[ApiVersion("1.0")]` | Declares which version the controller belongs to. |
+| `v{version:apiVersion}` in the route | The version comes from the URL instead of being typed-in text. |
+| `ReportApiVersions` | Responses carry `api-supported-versions: 1.0`. |
+| Document per version | `/openapi/v1.json` describes exactly v1. |
+
+Every new controller gets the same two lines: `[ApiVersion("1.0")]` and the versioned route.
+The default version already is 1.0, so setting `DefaultApiVersion` to it is redundant.
+
+### 14.5 How it is used later
+
+**A v2 of one endpoint:** a second controller for the same resource; v1 stays untouched. Both
+can send the same MediatR query and only shape the result differently, so no business logic is
+duplicated.
+
+```csharp
+[ApiVersion("2.0")]
+[Route("api/v{version:apiVersion}/products")]
+public sealed class ProductsV2Controller : ControllerBase
+{
+    // Returns ProductV2Dto, with the price as an object.
+}
+```
+
+**Retiring v1:** `[ApiVersion("1.0", Deprecated = true)]` adds the header
+`api-deprecated-versions: 1.0`; once nobody calls v1, the controller is deleted.
+
+**In the plan:** the Angular client is built against `/openapi/v1.json` (Phase 5); the gateway
+routes by URL (Phase 9); events follow the same idea with `V1/` and `V2/` namespaces in
+`Mercato.Contracts`, where a breaking change adds a version and never edits a published
+contract (TR-34); the public deployment makes the contract matter for real (Phase 14).
+
+### 14.6 Interview points
+
+- "A breaking change is anything an existing client could trip over: removed or renamed fields,
+  changed types or meaning, new required inputs. Additive changes are not breaking."
+- "We version in the URL because it is explicit and gateway-friendly; header or query-string
+  versioning keeps URLs stable at the cost of visibility."
+- "Old and new versions share the application layer; only the HTTP contract (controller and
+  DTO) is duplicated."
+- "Deprecation is announced through response headers and the OpenAPI document before a version
+  is removed."
+- Honest note for Mercato: with one client under our control a v2 may never be needed; it is set
+  up because it costs two attributes per controller from the start and a rewrite of every
+  controller when added late.
+
+### 14.7 Vocabulary
+
+| Term | Meaning here |
+|---|---|
+| Contract | What an endpoint accepts and returns; what clients are written against. |
+| Breaking change | A change that can make an existing client fail. |
+| Additive change | A change existing clients do not notice (new endpoint, new response field). |
+| Deprecation | Announcing that a version will be removed while it still works. |
+| API explorer | The ASP.NET Core metadata about endpoints that the OpenAPI generator reads. |

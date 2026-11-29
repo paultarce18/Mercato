@@ -1,3 +1,4 @@
+using Asp.Versioning;
 using Mercato.Api.ErrorHandling;
 using Mercato.Application;
 using Mercato.Infrastructure;
@@ -9,7 +10,22 @@ using Scalar.AspNetCore;
 WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 
 // Services (Phase 3 adds Application/Infrastructure registrations, versioning, middleware).
-builder.Services.AddOpenApi();
+// API versioning (TR-23): the version is part of the URL, e.g. /api/v1/products.
+builder.Services
+    .AddApiVersioning(options =>
+    {
+        //options.DefaultApiVersion = new ApiVersion(1, 0);
+        options.ApiVersionReader = new UrlSegmentApiVersionReader(); // Read the version from the URL path.
+        options.ReportApiVersions = true; // Response header "api-supported-versions" tells clients what exists.
+    })
+    .AddMvc() // Versioning support for controllers.
+    .AddApiExplorer(options =>
+    {
+        options.GroupNameFormat = "'v'VVV"; // Version 1.0 is named "v1": the OpenAPI document name.
+        options.SubstituteApiVersionInUrl = true; // Show /api/v1/... in the document, not the placeholder.
+    })
+    .AddOpenApi(); // One OpenAPI document per API version (replaces the plain AddOpenApi()).
+
 builder.Services.AddProblemDetails(); // The standard JSON error format (RFC 9457).
 builder.Services.AddExceptionHandler<GlobalExceptionHandler>(); // Our class that maps exceptions to it (TR-22).
 builder.Services.AddInfrastructure(builder.Configuration);
@@ -25,7 +41,7 @@ app.UseExceptionHandler();
 
 if (app.Environment.IsDevelopment())
 {
-    app.MapOpenApi();
+    app.MapOpenApi().WithDocumentPerVersion(); // /openapi/v1.json, later also /openapi/v2.json.
     app.MapScalarApiReference(); // A web page at /scalar that displays that document and can send requests.
 }
 

@@ -1,3 +1,4 @@
+using Asp.Versioning;
 using MediatR;
 using Mercato.Application.Catalog.Products.GetProductById;
 using Microsoft.AspNetCore.Mvc;
@@ -9,7 +10,8 @@ namespace Mercato.Api.Controllers;
 /// the work happens in the handlers (TR-05).
 /// </summary>
 [ApiController]
-[Route("api/v1/products")]
+[ApiVersion("1.0")] // This controller belongs to version 1.
+[Route("api/v{version:apiVersion}/products")] // {version:apiVersion} is filled from the URL: /api/v1/products.
 public sealed class ProductsController : ControllerBase
 {
     private readonly ISender sender;
