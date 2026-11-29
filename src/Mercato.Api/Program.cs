@@ -1,5 +1,6 @@
 using Asp.Versioning;
 using Mercato.Api.ErrorHandling;
+using Mercato.Api.Middleware;
 using Mercato.Application;
 using Mercato.Infrastructure;
 using Mercato.Infrastructure.Persistence;
@@ -40,6 +41,9 @@ builder.Services.AddSerilog((services, loggerConfiguration) => loggerConfigurati
     .ReadFrom.Services(services));
 
 WebApplication app = builder.Build();
+
+// First of all: every log line of the request, including the summary line, gets the correlation id.
+app.UseMiddleware<CorrelationIdMiddleware>();
 
 // One summary line per request: method, path, status code, duration.
 // Outermost, so it sees the final status code, including the ones GlobalExceptionHandler sets.
