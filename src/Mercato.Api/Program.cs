@@ -6,6 +6,7 @@ using Mercato.Infrastructure.Persistence;
 using Mercato.Infrastructure.Persistence.Seeding;
 using Microsoft.EntityFrameworkCore;
 using Scalar.AspNetCore;
+using Serilog;
 
 WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 
@@ -33,10 +34,19 @@ builder.Services.AddControllers(); // Finds the controller classes in this proje
 // Application layer: MediatR and (later) validators and behaviours.
 builder.Services.AddApplication(builder.Configuration["MediatR:LicenseKey"]);
 
+// Logging: Serilog becomes the engine behind ILogger<T>; sinks and levels come from appsettings (GeneralRules §8).
+builder.Services.AddSerilog((services, loggerConfiguration) => loggerConfiguration
+    .ReadFrom.Configuration(builder.Configuration)
+    .ReadFrom.Services(services));
+
 WebApplication app = builder.Build();
 
+// One summary line per request: method, path, status code, duration.
+// Outermost, so it sees the final status code, including the ones GlobalExceptionHandler sets.
+app.UseSerilogRequestLogging();
+
 // HTTP request pipeline.
-// Must come first: it wraps everything below, so any exception thrown later ends up in GlobalExceptionHandler.
+// Wraps everything below - order matters for this - strategic placement here. it wraps everything below, so any exception thrown later ends up in GlobalExceptionHandler.
 app.UseExceptionHandler();
 
 if (app.Environment.IsDevelopment())
