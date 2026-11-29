@@ -19,6 +19,8 @@ public sealed class CategoriesController : ControllerBase
     }
 
     /// <summary>Creates a category and returns its id.</summary>
+    /// POST /api/v1/categories
+    ///    { "name": "Electronics" }
     [HttpPost]
     [ProducesResponseType<Guid>(StatusCodes.Status201Created)]
     public async Task<ActionResult<Guid>> CreateAsync(CreateCategoryRequest request, CancellationToken cancellationToken)

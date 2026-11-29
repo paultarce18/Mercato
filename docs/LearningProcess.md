@@ -1380,3 +1380,129 @@ This split of reads and writes is the CQRS of TR-20.
 | Change tracker | EF Core's in-memory list of loaded and new objects and what changed in them. |
 | Unit of work | Writes all tracked changes in one transaction (`IUnitOfWork.SaveChangesAsync`). |
 | CQRS | Commands (writes) and queries (reads) are separate messages with separate paths. |
+
+---
+
+## 13. OpenAPI, Scalar and the ways to call the API (Phase 3)
+
+**Question:** What are OpenAPI and Scalar, why are they needed, and where is `v1.json`? How is
+the API called while developing (`.http` file, Postman, browser), and why did a breakpoint
+cause a `TaskCanceledException`?
+
+**Short answer:** OpenAPI is a standard JSON **description** of an HTTP API; ASP.NET Core
+generates it from the controllers at runtime. Scalar is a **web page** that displays that
+description and can send requests. Neither is a file in the repository.
+
+### 13.1 OpenAPI: the contract
+
+OpenAPI is a specification for a document (not a tool, not a library) that answers:
+
+- which addresses exist (`/api/v1/categories`, `/api/v1/products/{productId}`);
+- which verbs each accepts (GET, POST);
+- what goes in (a body with a `name` string; a `productId` that is a GUID);
+- what comes out (200 with a `ProductDto`, 404, 400 with field errors).
+
+"Swagger" is the older name for the same thing.
+
+**Menu:** the OpenAPI document is the restaurant's menu in a format every delivery app can read.
+It is not the food and not the kitchen; it says what can be ordered and what you get.
+
+Who reads it:
+
+- **The Angular app (Phase 5):** client code is written or generated from it (TR-52).
+- **Tools:** Postman can import it; gateways, test tools and code generators read it.
+- **Yourself:** an endpoint that looks wrong in the document is wrong for clients too.
+
+### 13.2 Where `v1.json` is
+
+There is no file on disk. The document is built in memory each time it is requested.
+
+```csharp
+builder.Services.AddOpenApi();   // registers the generator
+app.MapOpenApi();                // adds the address /openapi/v1.json (Development only)
+```
+
+On a request to `/openapi/v1.json` the generator reads the controllers, their routes,
+parameters, return types and `[ProducesResponseType]` attributes, builds the JSON and returns
+it. So `/openapi/v1.json` is an endpoint like any other, whose answer describes the other
+endpoints. Stop the API and it stops answering; add an action, restart, and it is in the
+document. `v1` is the document name; API versioning ties it to the `v1` in the routes.
+
+### 13.3 Scalar: the page
+
+```
+Controllers ──generates──▶ OpenAPI document (JSON) ──displayed by──▶ Scalar page (HTML)
+                            /openapi/v1.json                         /scalar
+```
+
+```csharp
+app.MapScalarApiReference();     // package Scalar.AspNetCore; page at /scalar (Development only)
+```
+
+Scalar fetches the document from the running API and draws a browsable site: endpoints, their
+inputs, possible responses and a button to send a request. Swagger UI is another viewer for the
+same document. The page is convenience, not necessity; what it adds over Postman:
+
+- **Always up to date:** generated from the code, nothing to maintain by hand.
+- **Zero setup for a visitor:** one URL shows and tries the whole API (useful for a portfolio).
+- **Shows the contract:** required fields, types and every declared response before sending.
+
+It shows only what the code declares: a response appears when the action has a
+`[ProducesResponseType]` for it. Both the document and the page are off in production, so the
+API does not advertise its internals.
+
+### 13.4 Launch profiles
+
+`Properties/launchSettings.json` has one block of settings per profile (`http`, `https`), and
+only the profile selected next to the Start button is used. `"launchBrowser": true` with
+`"launchUrl": "scalar"` opens the page on F5, but only when set in the **selected** profile.
+`dotnet run` in a terminal never opens a browser.
+
+### 13.5 Ways to call the API while developing
+
+| Tool | Good for | Note |
+|---|---|---|
+| Browser address bar | GET requests | Cannot send POST / PUT / DELETE. |
+| `Mercato.Api.http` in Visual Studio | Requests kept in the repo next to the code | Short timeout (see 13.6). |
+| Postman | Any request, saved in collections | Waits indefinitely by default. |
+| Scalar page (`/scalar`) | Trying endpoints with their contract in view | Always in sync with the code. |
+
+A `.http` file:
+
+```
+@Mercato.Api_HostAddress = http://localhost:5296      ← variable: address of the running API
+
+### Create a category: expect 201 and a GUID          ← "###" starts a request; the rest is a comment
+POST {{Mercato.Api_HostAddress}}/api/v1/categories    ← verb + URL; {{...}} inserts the variable
+Content-Type: application/json                        ← header
+                                                      ← empty line between headers and body
+{ "name": "Garden" }                                  ← body
+```
+
+The API must be running; the tool only sends requests to it. A 404 on `/api/v1/products`
+(without an id) means "no action for this address", not "product not found": only
+`GET api/v1/products/{productId:guid}` exists until the list endpoint is built.
+
+### 13.6 Breakpoints and `TaskCanceledException`
+
+Stopping at a breakpoint pauses the API, so no answer goes back. The `.http` client gives up
+after about 20 seconds and closes the connection; ASP.NET Core then cancels the request's
+`CancellationToken`, and the next awaited call (for example `SaveChangesAsync`) throws
+`TaskCanceledException`. Nothing is wrong with the code and nothing was saved.
+
+- Raise the request timeout of the `.http` client in the Visual Studio options, or use Postman
+  or the browser, which wait longer.
+- Use a **tracepoint** (breakpoint → Actions, "Continue code execution") to print a value
+  without pausing.
+- When an exception appears after sitting on a breakpoint, first run the same request without
+  the breakpoint: timeouts, cancelled tokens and expired locks are side effects of pausing.
+
+### 13.7 Vocabulary
+
+| Term | Meaning here |
+|---|---|
+| OpenAPI | Standard format for describing an HTTP API (formerly Swagger). |
+| OpenAPI document | The JSON description of this API, served at `/openapi/v1.json`. |
+| Scalar / Swagger UI | Web pages that display an OpenAPI document and send test requests. |
+| Launch profile | A named set of start-up settings in `launchSettings.json` (URLs, environment, browser). |
+| Tracepoint | A breakpoint that logs a message and continues instead of pausing. |

@@ -4,6 +4,7 @@ using Mercato.Infrastructure;
 using Mercato.Infrastructure.Persistence;
 using Mercato.Infrastructure.Persistence.Seeding;
 using Microsoft.EntityFrameworkCore;
+using Scalar.AspNetCore;
 
 WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 
@@ -25,6 +26,7 @@ app.UseExceptionHandler();
 if (app.Environment.IsDevelopment())
 {
     app.MapOpenApi();
+    app.MapScalarApiReference(); // A web page at /scalar that displays that document and can send requests.
 }
 
 app.UseHttpsRedirection();
