@@ -1642,3 +1642,401 @@ contract (TR-34); the public deployment makes the contract matter for real (Phas
 | Additive change | A change existing clients do not notice (new endpoint, new response field). |
 | Deprecation | Announcing that a version will be removed while it still works. |
 | API explorer | The ASP.NET Core metadata about endpoints that the OpenAPI generator reads. |
+
+---
+
+## 15. Logging: ILogger, Serilog and who writes the log lines (Phase 3)
+
+**Question:** After adding Serilog, is that all the logging there is? Don't we have to write
+`logger.Error(...)` ourselves? How does Serilog know what the user does? And how is the console
+output of one request read?
+
+**Short answer:** Serilog knows nothing about the application. It is the delivery system: it
+takes log lines that some code wrote and sends them to the configured outputs. The lines come
+from two sources: the framework (automatically) and our own `logger.Log...` calls (by hand).
+
+### 15.1 Abstraction and engine
+
+`ILogger<T>` is the abstraction every class asks for; Serilog is the engine behind it, set up
+once in `Program.cs`. Replacing the logging library touches no business code (socket and plug,
+section 8.6).
+
+```csharp
+builder.Services.AddSerilog((services, loggerConfiguration) => loggerConfiguration
+    .ReadFrom.Configuration(builder.Configuration)   // sinks and levels come from appsettings
+    .ReadFrom.Services(services));
+
+app.UseSerilogRequestLogging();                      // one summary line per HTTP request
+```
+
+Where logs go (**sinks**) and how much is logged (**levels**) is configuration, not code
+(GeneralRules §8): the `Serilog` section of `appsettings.json`, with `Override` to quieten the
+framework (`Microsoft.AspNetCore`, `Microsoft.EntityFrameworkCore` at Warning). In Development
+`Mercato` is at Debug and `Microsoft.EntityFrameworkCore.Database.Command` at Information, so
+every SQL statement is visible.
+
+### 15.2 Structured logging
+
+A log line is a message template plus named values, not just text.
+
+```csharp
+logger.LogInformation("Order {OrderId} placed for {Total}", orderId, total);   // right: named placeholders
+logger.LogInformation($"Order {orderId} placed for {total}");                  // wrong: values baked into text
+```
+
+With the first form a log tool answers "everything where `OrderId` = 1001"; with the second only
+text search is possible. The methods are `LogDebug`, `LogInformation`, `LogWarning`, `LogError`,
+`LogCritical` (`logger.Error` / `logger.Warn` are the spellings of other libraries).
+
+### 15.3 The two sources of log lines
+
+| Line | Written by |
+|---|---|
+| `HTTP POST ... responded 201 in 422 ms` | Request-logging middleware (framework side) |
+| `Executed DbCommand ... INSERT INTO ...` | EF Core |
+| `Now listening on: ...` | ASP.NET Core host |
+| MediatR licence warning | MediatR |
+| `Unhandled exception while processing ...` | Our `GlobalExceptionHandler` |
+| `Category {CategoryId} created ...` | A handler of ours, by hand |
+
+Framework lines describe the technical side (URL, status, SQL). Only our own calls can say what
+something meant for the business.
+
+### 15.4 Where our log calls go
+
+| Place | What it logs |
+|---|---|
+| `GlobalExceptionHandler` | Every failure, once, with the exception object (EXC-09, EXC-12). |
+| MediatR logging behaviour | Every use case: name, start, duration; written once for all handlers (TR-21). |
+| Individual handlers | Business events someone will ask about later: order placed, payment declined. |
+
+```csharp
+private readonly ILogger<CreateCategoryHandler> logger;   // injected like any other dependency
+
+logger.LogInformation("Category {CategoryId} created with name {CategoryName}", category.Id, category.Name);
+```
+
+Because of the first two rows most handlers need no logging code at all.
+
+What not to log: every line of code (a log is not a debugger); anything in tight loops at
+Information; passwords, tokens, card numbers, personal data (log the id, not the content);
+and no `try { } catch { log }` in handlers, because exceptions travel to the global handler.
+
+| Level | Use for |
+|---|---|
+| Debug | Developer interest: handler entry/exit, timings. |
+| Information | Business events. Production default. |
+| Warning | Unexpected but handled: validation failure, business rule violation, retry. |
+| Error | The operation failed, the process is healthy. |
+| Critical | The process cannot continue. |
+
+### 15.5 Reading the output of one request
+
+```
+[00:46:58 INF] HTTP POST /api/v1/categories responded 307 in 0.6372 ms
+[00:46:58 WRN] You do not have a valid license key for the Lucky Penny software MediatR. ...
+[00:46:59 INF] Executed DbCommand (42ms) [Parameters=[@p0='?' (DbType = Guid), ...], CommandType='Text', CommandTimeout='30']
+INSERT INTO [catalog].[Categories] ([Id], [IsActive], [Name])
+VALUES (@p0, @p1, @p2);
+[00:46:59 INF] HTTP POST /api/v1/categories responded 201 in 422.3811 ms
+```
+
+1. **307:** the request went to the `http://` address; `UseHttpsRedirection()` answered "use
+   HTTPS" and the client sent it again. One click, two request lines. 307 keeps the method and
+   body, so the POST stays a POST (301/302 may be turned into a GET by clients).
+2. **Licence warning:** once, the first time MediatR is used; allowed for development.
+3. **INSERT:** appears at `SaveChangesAsync`, not at `repository.Add` (section 12.3). Values are
+   **parameters** (`@p0`...), which is what prevents SQL injection, and are shown as `'?'` so
+   that data does not leak into logs.
+4. **201 in 422 ms:** slow only as the first request after start-up (EF Core builds its model
+   and opens the first connection); later requests take a few milliseconds.
+
+### 15.6 Interview points
+
+- "Classes depend on `ILogger<T>`; the provider is configured once at the composition root."
+- "Structured logging: message templates with named properties, so logs are filtered by
+  `OrderId` or `UserId` rather than searched as text."
+- "Two layers: infrastructure logging comes from the framework and cross-cutting components;
+  business logging is a few deliberate Information-level events per use case."
+- "Levels are a contract; production runs at Information and above."
+- "We log identifiers, never secrets or personal data."
+
+---
+
+## 16. Middleware and the correlation ID (Phase 3)
+
+**Question:** What is a middleware, how is one written, and what is a correlation ID for?
+
+**Short answer:** a middleware is a component every HTTP request passes through, on the way in
+and again on the way out. A correlation ID is one id per request attached to every log line of
+that request, so the lines can be found among thousands and followed across services.
+
+### 16.1 The pipeline
+
+**Airport checkpoints:** every passenger walks through the same stations in the same order
+(check-in, security, passport control, gate). Each station can act, pass the passenger on or
+turn them back; on the way back the stations are passed in reverse.
+
+```
+Request  ──▶ [CorrelationId] ──▶ [RequestLogging] ──▶ [ExceptionHandler] ──▶ [HttpsRedirection] ──▶ Controller
+Response ◀── [CorrelationId] ◀── [RequestLogging] ◀── [ExceptionHandler] ◀── [HttpsRedirection] ◀──
+```
+
+**Order matters:** a middleware wraps everything registered after it and sees nothing of what is
+registered before it. That decides the order in `Program.cs`:
+
+| Order | Middleware | Why there |
+|---|---|---|
+| 1 | `CorrelationIdMiddleware` | Every later log line, including the summary line, carries the id. |
+| 2 | `UseSerilogRequestLogging()` | Outside the exception handler, so it sees the final status code. |
+| 3 | `UseExceptionHandler()` | Wraps everything below; exceptions end up in `GlobalExceptionHandler`. |
+| 4 | `UseHttpsRedirection()`, `MapControllers()` | The actual work. |
+
+A middleware can also **short-circuit**: answer by itself and not call `next` (the 307 redirect
+does that).
+
+### 16.2 The shape of a middleware
+
+```csharp
+internal sealed class CorrelationIdMiddleware
+{
+    private readonly RequestDelegate next;     // the rest of the pipeline
+
+    public async Task InvokeAsync(HttpContext httpContext)
+    {
+        // ...code here runs on the way in...
+        await next(httpContext).ConfigureAwait(false);
+        // ...code here runs on the way out...
+    }
+}
+
+app.UseMiddleware<CorrelationIdMiddleware>();  // registration: position = order
+```
+
+A constructor taking `RequestDelegate next`, a public `InvokeAsync(HttpContext)`. The class is
+created once for the application, so it holds no per-request state in fields.
+
+### 16.3 The correlation ID
+
+Without it the lines of one request belong together only by being next to each other; with 50
+requests at once they interleave.
+
+1. On the way in: take the `X-Correlation-ID` header if the caller sent a usable one, otherwise
+   generate a GUID.
+2. Write it to the response header, so the caller can quote it when reporting a problem.
+3. `logger.BeginScope(...)` attaches it as the property `CorrelationId` to everything logged
+   while the request runs, by any class. No class adds it to its own log calls.
+4. The console `outputTemplate` in `appsettings.json` prints `{CorrelationId}`; Serilog picks the
+   scope up through `"Enrich": [ "FromLogContext" ]`.
+
+```
+[14:20:01 INF] 3f2a9c1e-... Executed DbCommand (4ms) ... INSERT INTO [catalog].[Categories] ...
+[14:20:01 INF] 3f2a9c1e-... HTTP POST /api/v1/categories responded 201 in 12.4 ms
+```
+
+The incoming header is **untrusted input**: its length is capped before it reaches the logs
+(log injection). Start-up lines carry no id because they belong to no request.
+
+ASP.NET Core also creates a trace id per request (the `traceId` in ProblemDetails responses);
+OpenTelemetry builds on that for distributed tracing (Phase 10). The custom header is the
+classic approach and the id that is passed on to other services (Phases 8-9).
+
+### 16.4 Two pipelines, not one
+
+| | HTTP middleware | MediatR pipeline behaviour |
+|---|---|---|
+| Wraps | Every HTTP request | Every command and query |
+| Knows about | URLs, headers, status codes | The message and its result; nothing about HTTP |
+| Lives in | `Mercato.Api` | `Mercato.Application` |
+| Examples | Correlation id, request logging, exception handling, authentication | Validation, use-case logging |
+| Also runs for | – | Messages sent by the Worker (Phase 8), where there is no HTTP |
+
+Rule of thumb: HTTP concerns in middleware, use-case concerns in behaviours (TR-21, TR-22).
+
+### 16.5 Interview points
+
+- "Middleware is a pipeline around every request; each component wraps everything registered
+  after it, so order is a design decision."
+- "A correlation ID ties together the logs of one request and is propagated in a header to
+  follow it across services."
+- "The header is untrusted input and is validated before being logged."
+- "It is attached with a logging scope, so it is a cross-cutting concern solved in one place."
+- "Cross-cutting concerns have two homes: HTTP middleware for transport concerns, mediator
+  behaviours for use-case concerns that must also apply outside HTTP."
+
+### 16.6 Vocabulary
+
+| Term | Meaning here |
+|---|---|
+| Middleware | Component in the HTTP pipeline with code before and after `next`. |
+| Short-circuit | A middleware answers by itself and does not call `next`. |
+| Correlation ID | One id per request, on every log line and in the response header. |
+| Logging scope | `BeginScope`: properties attached to all log calls inside a block. |
+| Sink | A destination for log events (console, file, Seq). |
+| Enricher | Adds properties to every log event (`FromLogContext`). |
+| Log injection | Forged log content smuggled in through unvalidated input. |
+
+---
+
+## 17. Error handling and validation: ProblemDetails, the global handler, FluentValidation (Phase 3)
+
+**Question:** How does an error in the application become an HTTP response? Where is input
+validated, and why is it validated twice?
+
+**Short answer:** nobody catches exceptions along the way. They travel up to one class,
+`GlobalExceptionHandler`, which picks the status code, logs once and answers with a standard
+JSON error (ProblemDetails). Input is checked by a FluentValidation validator that a MediatR
+behaviour runs before every handler; the domain checks again as the last line of defence.
+
+### 17.1 The problem
+
+Before step 4 an empty category name produced a 500 with a stack trace as plain text. Bad
+twice: it leaks internals, and a client such as the Angular app cannot parse it.
+
+### 17.2 ProblemDetails (RFC 9457)
+
+One JSON shape for every error, so clients handle errors one way.
+
+```json
+{
+  "type": "https://tools.ietf.org/html/rfc9110#section-15.6.1",
+  "title": "An error occurred while processing your request.",
+  "status": 500,
+  "detail": "An unexpected error occurred.",
+  "traceId": "00-84c1..."
+}
+```
+
+For validation errors the same shape carries a message list per field:
+
+```json
+{
+  "title": "One or more validation errors occurred.",
+  "status": 400,
+  "errors": { "Name": [ "'Name' must not be empty." ] }
+}
+```
+
+### 17.3 One global exception handler
+
+```csharp
+builder.Services.AddProblemDetails();                              // the standard error format
+builder.Services.AddExceptionHandler<GlobalExceptionHandler>();    // our mapping class
+app.UseExceptionHandler();                                         // the middleware that calls it
+```
+
+`GlobalExceptionHandler` implements `IExceptionHandler` and maps by exception type
+(ARCHITECTURE.md §9):
+
+| Exception | Meaning | Status | Logged as |
+|---|---|---|---|
+| `ValidationException` (FluentValidation) | The client sent bad input | 400 + field errors | Warning |
+| A "not found" domain exception | The thing asked for does not exist | 404 | Warning |
+| Any other `MercatoException` | A valid request broke a business rule (out of stock, invalid transition) | 409 Conflict | Warning |
+| Anything else | A bug or an infrastructure failure | 500, neutral text | Error, with the exception object |
+
+Rules behind it:
+
+- **Handlers and controllers do not catch** (EXC-12). A `catch` exists only where the exception
+  is handled meaningfully; broad catches only at boundaries (EXC-05).
+- **No internals to the client.** A domain message is written for users and is shown; anything
+  else gets "An unexpected error occurred." The details go to the log, where they belong.
+- **Log once**, in the handler, with the exception object (EXC-09).
+- **4xx vs 5xx:** 4xx means the caller must change the request; 5xx means the server failed and
+  the same request may work later. Monitoring alerts on 5xx, not on 4xx.
+
+Status codes used so far:
+
+| Code | Meaning | Where it comes from |
+|---|---|---|
+| 200 OK | Read succeeded | `Ok(dto)` |
+| 201 Created | Created; `Location` header points at the new resource | `Created(...)` |
+| 307 | Redirect to HTTPS, method kept | `UseHttpsRedirection()` |
+| 400 Bad Request | Invalid input | Validation; malformed JSON (`[ApiController]`) |
+| 404 Not Found | No such resource, or no such route | `NotFound()`; routing |
+| 409 Conflict | Request valid, business rule says no | Domain exception |
+| 500 | Bug or infrastructure failure | Everything unexpected |
+
+### 17.4 Validation with FluentValidation
+
+Three pieces:
+
+```csharp
+// 1. A validator per command: the input rules, readable as a list.
+public sealed class CreateCategoryValidator : AbstractValidator<CreateCategoryCommand>
+{
+    public CreateCategoryValidator()
+    {
+        RuleFor(command => command.Name)
+            .NotEmpty()
+            .MaximumLength(Category.NameMaxLength);   // the limit comes from the domain constant
+    }
+}
+```
+
+```csharp
+// 2. A MediatR behaviour that runs before EVERY handler (TR-21).
+public async Task<TResponse> Handle(TRequest request, RequestHandlerDelegate<TResponse> next, CancellationToken cancellationToken)
+{
+    // run all IValidator<TRequest>; collect the failures
+    if (failures.Count > 0)
+    {
+        throw new ValidationException(failures);       // the handler never runs
+    }
+
+    return await next(cancellationToken).ConfigureAwait(false);   // next behaviour, or the handler
+}
+```
+
+```csharp
+// 3. Registration in AddApplication(): found by scanning, nothing to register per use case.
+configuration.AddOpenBehavior(typeof(ValidationBehaviour<,>));
+services.AddValidatorsFromAssembly(typeof(DependencyInjection).Assembly);
+```
+
+```
+Controller ──Send──▶ [ValidationBehaviour] ──valid──▶ Handler ──▶ ...
+                            │
+                         invalid ──▶ ValidationException ──▶ GlobalExceptionHandler ──▶ 400 + field errors
+```
+
+A new command needs only its own validator class; the behaviour and the 400 mapping exist once.
+A message without a validator (a query, for example) passes straight through.
+
+### 17.5 Why the same rule is checked twice
+
+| Layer | Checks | Purpose | On failure |
+|---|---|---|---|
+| `[ApiController]` model binding | The JSON is well-formed, required properties are present | Reject what cannot even be read | Automatic 400 |
+| Validator (Application) | Input rules: not empty, max length, ranges | A friendly message per field, all errors at once | 400 via `ValidationException` |
+| Domain (`Category.Create`) | Invariants: an object is never in an invalid state | Last line of defence; the domain never trusts its callers | `ArgumentException` → 500 (a bug: the validator should have caught it) |
+| Database | Constraints: `NOT NULL`, max length, unique indexes | Holds even under concurrency (section 10) | `DbUpdateException` |
+
+**Input validation vs business rules:** "name must not be empty" can be checked from the request
+alone, so it is validation (400). "Not enough stock" depends on the current state of the system,
+so it is a business rule in the domain (409).
+
+### 17.6 Interview points
+
+- "Exceptions are not caught along the way; one global handler maps them to RFC 9457
+  ProblemDetails, logs once and never leaks internals to the client."
+- "Domain exceptions derive from one base type and represent business rule violations; they map
+  to 404 or 409. Programming errors stay `ArgumentException` / `InvalidOperationException` and
+  map to 500."
+- "Validation is a cross-cutting concern: a pipeline behaviour runs FluentValidation validators
+  before every handler, so handlers only see valid input."
+- "Input validation gives the user all field errors at once; domain invariants guarantee
+  correctness even if a caller skips validation; database constraints guarantee it under
+  concurrency. They are layers, not duplicates."
+- "4xx is the client's problem, 5xx is ours; alerts go on 5xx."
+
+### 17.7 Vocabulary
+
+| Term | Meaning here |
+|---|---|
+| ProblemDetails | Standard JSON body for HTTP API errors (RFC 9457). |
+| `IExceptionHandler` | ASP.NET Core interface for a class that turns unhandled exceptions into responses. |
+| Validator | `AbstractValidator<T>` class holding the input rules of one message. |
+| Pipeline behaviour | MediatR component that wraps every handler (`IPipelineBehavior<,>`). |
+| Invariant | A rule an object guarantees at all times, enforced inside the domain class. |
+| Model binding | ASP.NET Core filling action parameters from route, query and body. |
