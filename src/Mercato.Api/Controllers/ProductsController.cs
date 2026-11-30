@@ -1,6 +1,8 @@
 using Asp.Versioning;
 using MediatR;
 using Mercato.Application.Catalog.Products.GetProductById;
+using Mercato.Application.Catalog.Products.ListProducts;
+using Mercato.Application.Common.Models;
 using Microsoft.AspNetCore.Mvc;
 
 namespace Mercato.Api.Controllers;
@@ -42,4 +44,25 @@ public sealed class ProductsController : ControllerBase
 
         return Ok(product);
     }
+
+
+    /// <summary>Returns one page of active products, optionally filtered by name and category.</summary>
+    [HttpGet]
+    [ProducesResponseType<PagedResult<ProductListItemDto>>(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    public async Task<ActionResult<PagedResult<ProductListItemDto>>> ListAsync(
+        [FromQuery] string? search,
+        [FromQuery] Guid? categoryId,
+        CancellationToken cancellationToken,
+        [FromQuery] int page = 1,
+        [FromQuery] int pageSize = 20)
+    {
+        // [FromQuery] fills each parameter from the query string; page and pageSize have defaults.
+        PagedResult<ProductListItemDto> result = await sender
+            .Send(new ListProductsQuery(search, categoryId, page, pageSize), cancellationToken)
+            .ConfigureAwait(false);
+
+        return Ok(result);
+    }
+
 }

@@ -38,7 +38,7 @@ public sealed class CategoriesController : ControllerBase
     ///    { "name": "Electronics" }
     [HttpPost]
     [ProducesResponseType<Guid>(StatusCodes.Status201Created)]
-    public async Task<ActionResult<Guid>> CreateAsync(CreateCategoryRequest request, CancellationToken cancellationToken)
+    public async Task<ActionResult<Guid>> CreateAsync(CreateCategoryRequest request, CancellationToken cancellationToken) // - The request body is JSON, and [ApiController] fills the parameter from it.
     {
         // [ApiController] fills "request" from the JSON body because it is a complex type.
         Guid categoryId = await sender.Send(new CreateCategoryCommand(request.Name), cancellationToken)
