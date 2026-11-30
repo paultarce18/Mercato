@@ -70,8 +70,8 @@ internal sealed class GlobalExceptionHandler : IExceptionHandler
         }
         else
         {
-            // Expected and handled: a business rule said no (GeneralRules §8, Warning).
-            logger.LogWarning(exception, "Business rule violation while processing {RequestPath}", httpContext.Request.Path);
+            // Expected and handled: not found, or a business rule said no (GeneralRules §8, Warning).
+            logger.LogWarning(exception, "Request rejected with status {StatusCode} while processing {RequestPath}", statusCode, httpContext.Request.Path);
         }
 
         httpContext.Response.StatusCode = statusCode;

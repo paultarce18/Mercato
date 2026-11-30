@@ -1,8 +1,10 @@
 using Asp.Versioning;
 using MediatR;
+using Mercato.Application.Catalog.Products.ChangeProductPrice;
 using Mercato.Application.Catalog.Products.CreateProduct;
 using Mercato.Application.Catalog.Products.GetProductById;
 using Mercato.Application.Catalog.Products.ListProducts;
+using Mercato.Application.Catalog.Products.SetProductActive;
 using Mercato.Application.Catalog.Products.UpdateProduct;
 using Mercato.Application.Common.Models;
 using Microsoft.AspNetCore.Mvc;
@@ -111,6 +113,44 @@ public sealed class ProductsController : ControllerBase
         await sender.Send(command, cancellationToken).ConfigureAwait(false);
 
         // 204 No Content: it worked and there is nothing to send back.
+        return NoContent();
+    }
+
+    /// <summary>Sets a new price for a product.</summary>
+    [HttpPut("{productId:guid}/price")]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> ChangePriceAsync(
+        Guid productId,
+        ChangeProductPriceRequest request,
+        CancellationToken cancellationToken)
+    {
+        await sender.Send(new ChangeProductPriceCommand(productId, request.Price), cancellationToken).ConfigureAwait(false);
+
+        return NoContent();
+    }
+
+    /// <summary>Makes a product visible in the shop again.</summary>
+    [HttpPost("{productId:guid}/activate")]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> ActivateAsync(Guid productId, CancellationToken cancellationToken)
+    {
+        // POST, not PUT: this is an action on the product, not a replacement of its data. No body is needed.
+        await sender.Send(new SetProductActiveCommand(productId, IsActive: true), cancellationToken).ConfigureAwait(false);
+
+        return NoContent();
+    }
+
+    /// <summary>Hides a product from the shop without deleting it (BR-12).</summary>
+    [HttpPost("{productId:guid}/deactivate")]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> DeactivateAsync(Guid productId, CancellationToken cancellationToken)
+    {
+        await sender.Send(new SetProductActiveCommand(productId, IsActive: false), cancellationToken).ConfigureAwait(false);
+
         return NoContent();
     }
 }
