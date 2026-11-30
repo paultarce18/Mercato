@@ -9,4 +9,7 @@ public interface ICategoryQueries
 {
     /// <summary>Returns all active categories, sorted by name. Empty when there are none.</summary>
     public Task<IReadOnlyList<CategoryDto>> ListActiveAsync(CancellationToken cancellationToken);
+
+    /// <summary>True when a category with this id exists and is active.</summary>
+    public Task<bool> ExistsActiveAsync(Guid categoryId, CancellationToken cancellationToken);
 }

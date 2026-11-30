@@ -1,5 +1,6 @@
 using Asp.Versioning;
 using MediatR;
+using Mercato.Application.Catalog.Products.CreateProduct;
 using Mercato.Application.Catalog.Products.GetProductById;
 using Mercato.Application.Catalog.Products.ListProducts;
 using Mercato.Application.Common.Models;
@@ -65,4 +66,26 @@ public sealed class ProductsController : ControllerBase
         return Ok(result);
     }
 
+    /// <summary>Creates a product for a vendor and returns its id.</summary>
+    [HttpPost]
+    [ProducesResponseType<Guid>(StatusCodes.Status201Created)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    public async Task<ActionResult<Guid>> CreateAsync(CreateProductRequest request, CancellationToken cancellationToken)
+    {
+        // Translate the HTTP body into the application message. In Phase 4 the vendor id
+        // will be taken from the logged-in user instead of the body (ADR-030).
+        CreateProductCommand command = new(
+            request.VendorId,
+            request.CategoryId,
+            request.Name,
+            request.Description,
+            request.Sku,
+            request.Price,
+            request.ImageUrl);
+
+        Guid productId = await sender.Send(command, cancellationToken).ConfigureAwait(false);
+
+        // 201 Created, with the address of the new resource in the Location header.
+        return Created($"/api/v1/products/{productId}", productId);
+    }
 }

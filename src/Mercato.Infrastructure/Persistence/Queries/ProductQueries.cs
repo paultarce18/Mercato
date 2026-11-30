@@ -83,4 +83,10 @@ internal sealed class ProductQueries : IProductQueries
 
         return new PagedResult<ProductListItemDto>(items, page, pageSize, totalCount);
     }
+
+    public Task<bool> SkuExistsAsync(Guid vendorId, string sku, CancellationToken cancellationToken)
+    {
+        // Uses the unique index on (VendorId, Sku), so this is an index seek.
+        return dbContext.Products.AnyAsync(product => product.VendorId == vendorId && product.Sku == sku, cancellationToken);
+    }
 }

@@ -23,4 +23,7 @@ public interface IProductQueries
         int page,
         int pageSize,
         CancellationToken cancellationToken);
+
+    /// <summary>True when this vendor already has a product with this SKU (active or not).</summary>
+    public Task<bool> SkuExistsAsync(Guid vendorId, string sku, CancellationToken cancellationToken);
 }

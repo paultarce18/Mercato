@@ -30,9 +30,11 @@ public static class DependencyInjection
         services.AddDbContext<MercatoDbContext>(options => options.UseSqlServer(connectionString));
         services.AddScoped<IProductQueries, ProductQueries>();
         services.AddScoped<ICategoryQueries, CategoryQueries>();
+        services.AddScoped<IVendorQueries, VendorQueries>();
         // Write side: repositories, and the unit of work that saves their changes.
         services.AddScoped<ICategoryRepository, CategoryRepository>();
         services.AddScoped<IVendorRepository, VendorRepository>();
+        services.AddScoped<IProductRepository, ProductRepository>();
 
         // The unit of work IS the request's DbContext: the same object the repositories use,
         // so one save writes everything they changed.

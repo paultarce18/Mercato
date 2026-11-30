@@ -27,4 +27,9 @@ internal sealed class CategoryQueries : ICategoryQueries
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
     }
+
+    public Task<bool> ExistsActiveAsync(Guid categoryId, CancellationToken cancellationToken)
+    {
+        return dbContext.Categories.AnyAsync(category => category.Id == categoryId && category.IsActive, cancellationToken);
+    }
 }
