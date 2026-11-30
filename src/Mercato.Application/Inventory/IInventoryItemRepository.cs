@@ -11,8 +11,8 @@ public interface IInventoryItemRepository
     /// Returns the stock record of this product together with its holds, or null when the product
     /// has none yet. The item is tracked: changes are written at the next save.
     /// </summary>
-    Task<InventoryItem?> GetByProductIdAsync(Guid productId, CancellationToken cancellationToken);
+    public Task<InventoryItem?> GetByProductIdAsync(Guid productId, CancellationToken cancellationToken);
 
     /// <summary>Marks a new stock record to be inserted at the next save.</summary>
-    void Add(InventoryItem inventoryItem);
+    public void Add(InventoryItem inventoryItem);
 }
