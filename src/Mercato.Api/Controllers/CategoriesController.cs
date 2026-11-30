@@ -1,6 +1,7 @@
 using Asp.Versioning;
 using MediatR;
 using Mercato.Application.Catalog.Categories.CreateCategory;
+using Mercato.Application.Catalog.Categories.ListCategories;
 using Microsoft.AspNetCore.Mvc;
 
 namespace Mercato.Api.Controllers;
@@ -18,6 +19,18 @@ public sealed class CategoriesController : ControllerBase
     public CategoriesController(ISender sender)
     {
         this.sender = sender;
+    }
+
+    /// <summary>Returns all active categories, sorted by name.</summary>
+    [HttpGet]
+    [ProducesResponseType<IReadOnlyList<CategoryDto>>(StatusCodes.Status200OK)]
+    public async Task<ActionResult<IReadOnlyList<CategoryDto>>> ListAsync(CancellationToken cancellationToken)
+    {
+        IReadOnlyList<CategoryDto> categories = await sender.Send(new ListCategoriesQuery(), cancellationToken)
+            .ConfigureAwait(false);
+
+        // An empty list is still a successful answer: 200 with [], never 404.
+        return Ok(categories);
     }
 
     /// <summary>Creates a category and returns its id.</summary>
