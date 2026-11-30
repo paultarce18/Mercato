@@ -2067,3 +2067,286 @@ so it is a business rule in the domain (409).
 | Pipeline behaviour | MediatR component that wraps every handler (`IPipelineBehavior<,>`). |
 | Invariant | A rule an object guarantees at all times, enforced inside the domain class. |
 | Model binding | ASP.NET Core filling action parameters from route, query and body. |
+
+---
+
+## 18. Building use cases: lists, paging, checks against the database, updates and HTTP verbs (Phase 3)
+
+**Question:** With the pipeline in place, how are the real use cases built? How does a list
+endpoint work, where do checks that need the database go, how is an existing object changed,
+which HTTP verb and status code fit which case, and how does one module ask another for data?
+
+**Short answer:** every use case is one of two shapes. A **read** is query → handler → query
+port → DTO. A **write** is command → validator → handler → repository → aggregate → save. Step 8
+filled both shapes with the catalog and stock use cases.
+
+### 18.1 What exists after step 8
+
+| Endpoint | Use case | Shape |
+|---|---|---|
+| `GET /categories` | List active categories | Read, list |
+| `POST /categories` | Create category | Write, create |
+| `POST /vendors` | Create vendor | Write, create |
+| `GET /products` | List with search, filter, paging | Read, paged list |
+| `GET /products/{id}` | One product | Read, single |
+| `POST /products` | Create product | Write, create with database checks |
+| `PUT /products/{id}` | Update descriptive data | Write, load-change-save |
+| `PUT /products/{id}/price` | Change price | Write, load-change-save |
+| `POST /products/{id}/activate`, `/deactivate` | Show / hide | Write, action |
+| `PUT /products/{id}/stock` | Set stock | Write, create-or-change, second module |
+
+Files of one write slice, always in the same places:
+
+```
+Application/<Module>/<Area>/<UseCase>/   Command, Validator, Handler
+Application/<Module>/<Area>/             I<X>Repository (write port), I<X>Queries (read port)
+Infrastructure/Persistence/Repositories/ <X>Repository
+Infrastructure/Persistence/Queries/      <X>Queries
+Infrastructure/DependencyInjection.cs    one registration per port
+Api/Controllers/                         <X>Controller action, <UseCase>Request
+```
+
+Handlers, validators and behaviours are found by assembly scanning; only ports are registered
+by hand.
+
+### 18.2 Lists and deferred execution
+
+```csharp
+return await dbContext.Categories
+    .Where(category => category.IsActive)          // builds the query
+    .OrderBy(category => category.Name)            // builds the query
+    .Select(category => new CategoryDto(category.Id, category.Name))
+    .ToListAsync(cancellationToken)                // sends ONE SQL statement
+    .ConfigureAwait(false);
+```
+
+An `IQueryable` is a description of a query. `Where`, `OrderBy`, `Select`, `Skip`, `Take` only
+extend the description; it runs when it is **materialised** (`ToListAsync`,
+`FirstOrDefaultAsync`, `CountAsync`, `AnyAsync`). Filtering and sorting therefore happen in the
+database. Calling `ToList()` early and filtering afterwards would load the whole table into
+memory.
+
+- A list returns **200 with `[]`** when empty; 404 is for a single resource that does not exist.
+- Contracts return `IReadOnlyList<T>`, so callers cannot modify the result.
+- `AnyAsync` becomes `EXISTS` and stops at the first match; `Count() > 0` counts every row.
+
+### 18.3 Paging, search and filters
+
+```
+GET /api/v1/products?search=usb&categoryId=...&page=2&pageSize=20
+```
+
+```csharp
+IQueryable<Product> query = dbContext.Products.Where(product => product.IsActive);
+
+if (!string.IsNullOrWhiteSpace(search))
+{
+    query = query.Where(product => product.Name.Contains(search));     // LIKE '%search%', as a parameter
+}
+
+if (categoryId is not null)
+{
+    query = query.Where(product => product.CategoryId == categoryId);
+}
+
+int totalCount = await query.CountAsync(cancellationToken).ConfigureAwait(false);   // statement 1
+
+List<ProductListItemDto> items = await query
+    .OrderBy(product => product.Name).ThenBy(product => product.Id)    // complete, stable order
+    .Skip((page - 1) * pageSize).Take(pageSize)                        // OFFSET ... FETCH NEXT ...
+    .Select(...)
+    .ToListAsync(cancellationToken).ConfigureAwait(false);             // statement 2
+```
+
+- Optional filters are appended conditionally and still give one SQL statement.
+- The result is `PagedResult<T>`: `Items`, `Page`, `PageSize`, `TotalCount`, `TotalPages`.
+- The page size is capped (`MaxPageSize = 100`) by the query's validator; an unbounded list is a
+  performance and denial-of-service risk.
+- The sort order must be complete (`Name`, then `Id`), otherwise rows appear twice or go missing
+  between pages.
+- A list has its own, smaller DTO (`ProductListItemDto`); each read gets the shape it needs.
+
+| | Offset paging (used here) | Keyset paging |
+|---|---|---|
+| How | `OFFSET n ROWS FETCH NEXT m` | `WHERE Name > @lastSeen ORDER BY Name` |
+| Jump to page N | Yes | No, only next / previous |
+| Deep pages | Slower: skipped rows are still read | Constant speed |
+| Extra `COUNT` | Needed for "page 2 of 7" | Usually omitted (infinite scroll) |
+
+`LIKE '%text%'` cannot use an index because of the leading wildcard (section 5), so it scans.
+Fine for a small catalog; a full-text or search index is the answer at scale.
+
+### 18.4 Rules that need the database
+
+| Kind of rule | Example | Where | Result |
+|---|---|---|---|
+| Shape of the input | Name not empty, price > 0, at most two decimals | Validator, no I/O | 400 |
+| Needs stored data | Vendor exists, category is active, SKU is free | Validator with `MustAsync` | 400 with a field message |
+| Depends on the aggregate's current state | Stock not below what is promised | Domain method | 409 |
+| Must hold under concurrency | SKU unique, one stock row per product | Database constraint | Always enforced |
+
+```csharp
+public CreateProductValidator(IVendorQueries vendorQueries, ICategoryQueries categoryQueries, IProductQueries productQueries)
+{
+    RuleLevelCascadeMode = CascadeMode.Stop;     // per field, stop at the first failure
+
+    RuleFor(command => command.VendorId)
+        .NotEmpty()
+        .MustAsync(vendorQueries.ExistsActiveAsync)
+        .WithMessage("The vendor does not exist or is not active.");
+
+    RuleFor(command => command.Sku)
+        .NotEmpty()
+        .MaximumLength(Product.SkuMaxLength)
+        .MustAsync(async (command, sku, cancellationToken) =>
+            !await productQueries.SkuExistsAsync(command.VendorId, sku.Trim(), cancellationToken).ConfigureAwait(false))
+        .WithMessage("This vendor already has a product with this SKU.");
+}
+```
+
+- A validator takes dependencies like any class. It must be **public**: the assembly scan skips
+  internal validators, and then validation is silently not run (no build error, no exception).
+- Without the existence checks a wrong id would hit a foreign key and come back as a 500.
+- A check before the write is not safe under concurrency (read-then-write gap, section 10); the
+  unique index stays the real guarantee.
+- A missing resource named **in the body** is a 400 with a field error; 404 is for the resource
+  addressed by the URL.
+
+### 18.5 Changing something that exists: load, change, save
+
+```csharp
+Product product = await productRepository.GetByIdAsync(request.ProductId, cancellationToken).ConfigureAwait(false)
+    ?? throw new NotFoundException(nameof(Product), request.ProductId);        // 404
+
+product.Update(request.CategoryId, request.Name, request.Description, request.ImageUrl);
+
+await unitOfWork.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+```
+
+There is no "update" call on the repository. EF Core's **change tracker** keeps a snapshot of
+every loaded entity, compares at save time and writes an `UPDATE` with only the changed columns.
+Sending the identical request again produces a 204 and **no SQL at all**.
+
+| | `IProductRepository.GetByIdAsync` | `IProductQueries.GetByIdAsync` |
+|---|---|---|
+| Returns | `Product`, the aggregate | `ProductDto` |
+| Tracked | Yes | No |
+| Filter | None: inactive products can be edited and reactivated | Active only |
+| For | Writes | Reads |
+
+- A command without a result is `IRequest` (no type argument); its handler is
+  `IRequestHandler<TCommand>` with `Task Handle(...)`.
+- `NotFoundException` (Application, derives from `MercatoException`) is mapped to 404 by the
+  global handler.
+- The repository loads child rows the aggregate needs with `Include`
+  (`InventoryItems.Include(item => item.Holds)`): "the repository returns the whole aggregate".
+- For a row with a `rowversion`, the `UPDATE` ends in `WHERE [Id] = @p AND [RowVersion] = @p`
+  (section 10.4), visible in the log when stock is set a second time.
+- Deactivation hides and never deletes (BR-12): after `deactivate`, `GET` returns 404 and the
+  list omits the product, while the row is still there and `activate` brings it back.
+
+### 18.6 HTTP verbs and status codes
+
+| Verb | Meaning | Idempotent | Used for |
+|---|---|---|---|
+| GET | Read; changes nothing | Yes | Lists, single resources |
+| POST | Create, or perform an action | No | `POST /products`, `POST /products/{id}/activate` |
+| PUT | Replace the resource (or a sub-resource) | Yes | `PUT /products/{id}`, `.../price`, `.../stock` |
+| PATCH | Change part of a resource | Not necessarily | Not used so far |
+| DELETE | Remove | Yes | Not used: Mercato deactivates |
+
+**Idempotent** = sending it twice leaves the same state as sending it once. It matters because
+clients and gateways retry: a retried PUT is harmless, a retried POST may create two rows.
+
+| Situation | Status |
+|---|---|
+| Read succeeded | 200 |
+| Created | 201 + `Location` header |
+| Update or action succeeded, nothing to return | 204 |
+| Input invalid, or a referenced id in the body does not exist | 400 |
+| The resource in the URL does not exist | 404 |
+| Valid request, current state forbids it | 409 |
+
+The id that identifies the resource comes from the URL and is never repeated in the body; the
+controller combines both into one command.
+
+**Three kinds of 404:**
+
+| Request | Who answers | Body |
+|---|---|---|
+| Well-formed GUID that matches nothing, on a write | Handler throws `NotFoundException`; global handler | ProblemDetails with "Product ... was not found." |
+| Same, on `GET /products/{id}` | The controller's `NotFound()` | Generic "Not Found" |
+| Malformed id (`:guid` route constraint fails) or unknown address | Routing; none of our code runs | Empty |
+
+The log tells them apart: "Handling ...Command" plus a warning means our code ran; only the
+summary line means routing rejected the URL.
+
+### 18.7 Do not accept from the client what the server knows
+
+Before login exists, `POST /products` takes `vendorId` from the body (ADR-030): the owner of a
+**new** product is a decision the caller must supply. `PUT /products/{id}/stock` does not take
+one: the owner of an **existing** product is a fact stored in the catalog.
+
+- A second source for the same fact can disagree: stock of TechShop's product recorded under
+  BookWorld, and every tenant filter (TR-15) is wrong for that row.
+- The product must be checked for existence anyway (no foreign key across modules), so the
+  lookup cannot be avoided.
+- With login the same lookup becomes the ownership check ("does this product belong to the
+  calling vendor?").
+
+Rule: a client supplies decisions, never facts the server can look up or calculate (ids of
+related facts, prices, totals, ownership). The bug class is called over-posting or mass
+assignment.
+
+### 18.8 One module asking another: a port owned by the caller
+
+Inventory needs the vendor of a product; products belong to Catalog. Modules do not use each
+other's domain types (TR-12).
+
+```csharp
+// Mercato.Application/Inventory: owned by the module that needs the answer.
+public interface IProductLookup
+{
+    Task<Guid?> FindVendorIdAsync(Guid productId, CancellationToken cancellationToken);
+}
+```
+
+Infrastructure implements it with a query on the catalog tables; only a plain `Guid` crosses
+the boundary. If Inventory is extracted later, the same port is backed by an API call or a
+local copy fed by events, and no handler changes (ADR-031). The alternative that needs no
+lookup at all is event-driven: Catalog raises `ProductCreated` and Inventory creates its stock
+record in response (TR-24, later steps).
+
+### 18.9 Interview points
+
+- "Reads project straight to DTOs behind query ports; writes load a tracked aggregate, call a
+  domain method and save. I never load an aggregate just to display it."
+- "LINQ on `IQueryable` is deferred: the query is composed, including optional filters, and
+  executed once when materialised."
+- "List endpoints are always paged with a capped page size and a complete sort order. Offset
+  paging is simple and supports page numbers; keyset paging scales for deep pages."
+- "Validation has layers: shape rules without I/O, existence and uniqueness checks against the
+  database, state-dependent rules in the domain, and constraints as the guarantee under
+  concurrency."
+- "EF Core's change tracker generates an `UPDATE` with only the changed columns, and nothing
+  when nothing changed."
+- "PUT is idempotent, POST is not; that decides what a client may safely retry."
+- "404 for the resource in the URL, 400 for a bad reference in the body, 409 when the current
+  state forbids a valid request, 204 for a successful update."
+- "Never trust client-supplied facts: owner, price and totals are derived on the server."
+- "Modules talk through a port owned by the caller, or through events, so a module can be
+  extracted without rewriting its neighbours."
+
+### 18.10 Vocabulary
+
+| Term | Meaning here |
+|---|---|
+| Deferred execution | A LINQ query runs when materialised, not when written. |
+| Materialise | Execute the query and build objects (`ToListAsync`, `FirstOrDefaultAsync`). |
+| Projection | `Select` into a DTO: only the needed columns, nothing tracked. |
+| Offset / keyset paging | Skip N rows / continue after the last seen key. |
+| Change tracker | EF Core's record of loaded entities and their original values. |
+| Idempotent | Repeating the request does not change the result. |
+| Sub-resource | A part of a resource with its own address (`/products/{id}/stock`). |
+| Over-posting | A client sets fields it should not, by sending more than the endpoint expects. |
+| Upsert | Create the row if it is missing, otherwise change it (first `SetStock` call). |

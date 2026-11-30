@@ -144,5 +144,5 @@ Mobile app, real payment provider, real email delivery (logged instead), invoici
 
 ## 9. Open questions
 
-- MediatR vs. hand-written mediator (decide in Phase 3).
+- ~~MediatR vs. hand-written mediator~~ — resolved in Phase 3: MediatR (ADR-026).
 - Keycloak vs. Entra ID for the cloud deployment (decide in Phase 14).

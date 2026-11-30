@@ -447,7 +447,7 @@ sequenceDiagram
 
 | ID | Rule |
 |---|---|
-| TR-20 | **CQRS, in-process:** every use case is a command (writes) or a query (reads) with exactly one handler. Mediator: MediatR or a hand-written one (open question, Phase 3). Queries may bypass the domain and read via EF projections. |
+| TR-20 | **CQRS, in-process:** every use case is a command (writes) or a query (reads) with exactly one handler. Mediator: MediatR (ADR-026). Queries bypass the domain and read via EF projections behind query ports (ADR-028). |
 | TR-21 | **Pipeline behaviours** (cross-cutting around handlers): validation (FluentValidation), logging, transaction/unit-of-work for commands, tenancy enforcement. |
 | TR-22 | **Middleware** (cross-cutting around HTTP): correlation ID, request logging, global exception → ProblemDetails, authentication/authorisation, rate limiting (gateway from P9). |
 | TR-23 | **API shape:** REST, versioned by URL segment (`/api/v1`), `Asp.Versioning`, OpenAPI document per version, RFC 9457 ProblemDetails for all errors, pagination via `page`/`pageSize` with total count. |
@@ -600,8 +600,8 @@ endpoints through the gateway. Nothing else changes.
 
 ## 14. Open technical questions
 
-- Mediator: MediatR (license change in v13) vs. hand-written `ISender` — Phase 3.
-- Controllers vs. minimal APIs with endpoint groups — Phase 3 (leaning minimal APIs + `Asp.Versioning.Http`).
+- ~~Mediator: MediatR vs. hand-written `ISender`~~ — resolved in Phase 3: MediatR (ADR-026).
+- ~~Controllers vs. minimal APIs~~ — resolved in Phase 3: controllers with `Asp.Versioning.Mvc` (ADR-027).
 - Scheduled jobs: plain `BackgroundService` with `PeriodicTimer` vs. Quartz.NET — Phase 8.
 - Angular API client: NSwag/openapi-generator vs. hand-written — Phase 5.
 - Keycloak vs. Entra ID for the cloud deployment — Phase 14.
