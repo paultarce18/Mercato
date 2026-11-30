@@ -1,5 +1,6 @@
 using Mercato.Application.Catalog.Categories;
 using Mercato.Application.Catalog.Products;
+using Mercato.Application.Catalog.Vendors;
 using Mercato.Application.Common.Abstractions;
 using Mercato.Infrastructure.Persistence;
 using Mercato.Infrastructure.Persistence.Queries;
@@ -31,6 +32,7 @@ public static class DependencyInjection
         services.AddScoped<ICategoryQueries, CategoryQueries>();
         // Write side: repositories, and the unit of work that saves their changes.
         services.AddScoped<ICategoryRepository, CategoryRepository>();
+        services.AddScoped<IVendorRepository, VendorRepository>();
 
         // The unit of work IS the request's DbContext: the same object the repositories use,
         // so one save writes everything they changed.
