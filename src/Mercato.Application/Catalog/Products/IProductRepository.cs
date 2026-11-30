@@ -10,4 +10,10 @@ public interface IProductRepository
 {
     /// <summary>Marks a new product to be inserted at the next save. Does not touch the database itself.</summary>
     public void Add(Product product);
+
+    /// <summary>
+    /// Returns the product with this id, active or not, or null when there is none.
+    /// The product is tracked: changes made to it are written at the next save.
+    /// </summary>
+    public Task<Product?> GetByIdAsync(Guid productId, CancellationToken cancellationToken);
 }

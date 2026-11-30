@@ -3,6 +3,7 @@ using MediatR;
 using Mercato.Application.Catalog.Products.CreateProduct;
 using Mercato.Application.Catalog.Products.GetProductById;
 using Mercato.Application.Catalog.Products.ListProducts;
+using Mercato.Application.Catalog.Products.UpdateProduct;
 using Mercato.Application.Common.Models;
 using Microsoft.AspNetCore.Mvc;
 
@@ -87,5 +88,29 @@ public sealed class ProductsController : ControllerBase
 
         // 201 Created, with the address of the new resource in the Location header.
         return Created($"/api/v1/products/{productId}", productId);
+    }
+
+    /// <summary>Replaces the descriptive data of a product.</summary>
+    [HttpPut("{productId:guid}")]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> UpdateAsync(
+        Guid productId,
+        UpdateProductRequest request,
+        CancellationToken cancellationToken)
+    {
+        // Two sources are combined into one command: the id from the URL, the data from the body.
+        UpdateProductCommand command = new(
+            productId,
+            request.CategoryId,
+            request.Name,
+            request.Description,
+            request.ImageUrl);
+
+        await sender.Send(command, cancellationToken).ConfigureAwait(false);
+
+        // 204 No Content: it worked and there is nothing to send back.
+        return NoContent();
     }
 }
