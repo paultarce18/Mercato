@@ -1,6 +1,7 @@
 using Asp.Versioning;
 using MediatR;
 using Mercato.Application.Ordering.Carts.GetCart;
+using Mercato.Application.Ordering.Carts.RemoveCartItem;
 using Mercato.Application.Ordering.Carts.SetCartItem;
 using Microsoft.AspNetCore.Mvc;
 
@@ -13,6 +14,7 @@ namespace Mercato.Api.Controllers;
 /// </summary>
 [ApiController]
 [ApiVersion("1.0")]
+//Nesting shows ownership. The cart belongs to a customer, an item belongs to the cart. Reading the URL left to right goes from owner to owned.
 [Route("api/v{version:apiVersion}/customers/{customerId:guid}/cart")]
 public sealed class CartController : ControllerBase
 {
@@ -52,6 +54,18 @@ public sealed class CartController : ControllerBase
             .Send(new SetCartItemCommand(customerId, productId, request.Quantity), cancellationToken)
             .ConfigureAwait(false);
 
+        return NoContent();
+    }
+
+    /// <summary>Removes a product from the cart and releases its stock hold.</summary>
+    [HttpDelete("items/{productId:guid}")]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    public async Task<IActionResult> RemoveItemAsync(Guid customerId, Guid productId, CancellationToken cancellationToken)
+    {
+        // DELETE has no body: everything needed is in the URL.
+        await sender.Send(new RemoveCartItemCommand(customerId, productId), cancellationToken).ConfigureAwait(false);
+
+        // 204 also when the product was not in the cart: the caller wanted it gone, and it is.
         return NoContent();
     }
 }

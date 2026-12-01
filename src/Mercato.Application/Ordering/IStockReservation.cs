@@ -22,4 +22,10 @@ public interface IStockReservation
         int quantity,
         DateTimeOffset now,
         CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Drops the cart's hold on this product, so the units are available to others at once.
+    /// Does nothing when there is no such hold or the product has no stock record.
+    /// </summary>
+    public Task ReleaseHoldAsync(Guid productId, Guid cartId, CancellationToken cancellationToken);
 }

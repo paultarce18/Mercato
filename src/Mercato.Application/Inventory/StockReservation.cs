@@ -34,4 +34,13 @@ internal sealed class StockReservation : IStockReservation
 
         return now + InventoryItem.HoldDuration;
     }
+
+    public async Task ReleaseHoldAsync(Guid productId, Guid cartId, CancellationToken cancellationToken)
+    {
+        InventoryItem? inventoryItem = await inventoryItemRepository.GetByProductIdAsync(productId, cancellationToken).ConfigureAwait(false);
+
+        // No stock record means there can be no hold: nothing to release.
+        // ReleaseHold itself is a no-op when this cart holds nothing, so the caller need not check.
+        inventoryItem?.ReleaseHold(cartId);
+    }
 }
