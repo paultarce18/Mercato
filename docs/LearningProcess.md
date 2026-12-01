@@ -2350,3 +2350,126 @@ record in response (TR-24, later steps).
 | Sub-resource | A part of a resource with its own address (`/products/{id}/stock`). |
 | Over-posting | A client sets fields it should not, by sending more than the endpoint expects. |
 | Upsert | Create the row if it is missing, otherwise change it (first `SetStock` call). |
+
+---
+
+## 19. The cart: one request, two modules, one transaction (Phase 3)
+
+**Question:** How does "add to cart" change the cart and the stock together without the modules
+knowing each other? Where does a validation message such as `'Quantity' must be greater than or
+equal to '0'.` come from? What does the SQL of a repository load with `Include` mean?
+
+**Short answer:** the cart handler asks two ports that the Ordering module owns, changes tracked
+objects of both modules in memory and saves once; that single save is one transaction. Default
+validation messages are written by FluentValidation. SQL topics are collected in
+`SQLLearning.md`; the `Include` statement is explained there in section 24.
+
+### 19.1 What "add to cart" does (FR-CA-01, FR-IN-02)
+
+```
+PUT /api/v1/customers/{customerId}/cart/items/{productId}     { "quantity": 2 }
+
+1. Ask Catalog:   does the product exist, who sells it, what does it cost?      (IProductCatalog)
+2. Load the customer's active cart, or create one.                              (ICartRepository)
+3. Ask Inventory: hold this quantity for this cart for 15 minutes.              (IStockReservation)
+4. Put the item in the cart, with name, price and the hold's expiry copied in.  (Cart.SetItem)
+5. Save: cart and stock hold are written together.                              (IUnitOfWork)
+```
+
+- The request body carries only the quantity. Customer and product come from the URL; the
+  **price is looked up**, never sent by the client (section 18.7).
+- It is a PUT: the request states the final quantity, so sending it twice leaves the same cart.
+  "Add" and "change quantity" are one use case; the stock hold is replaced, not added to.
+- Not enough stock is a business rule in `InventoryItem.Hold`: `InsufficientStockException`,
+  409. It is thrown in step 3, before the cart is touched, so nothing is half done.
+- Stock held by one cart is not available to another: `Available = OnHand - Reserved - active
+  holds of other carts`.
+
+### 19.2 Why one save is one transaction
+
+```csharp
+DateTimeOffset holdExpiresAt = await stockReservation.HoldAsync(...);   // changes an InventoryItem in memory
+cart.SetItem(...);                                                     // changes the Cart in memory
+await unitOfWork.SaveChangesAsync(cancellationToken);                  // writes both, or neither
+```
+
+Every repository in a request receives the **same** scoped `MercatoDbContext`, and the unit of
+work is that context (ADR-029). So the cart loaded by `CartRepository` and the stock item loaded
+by `InventoryItemRepository` are tracked by one change tracker, and one `SaveChangesAsync` sends
+all their changes in one database transaction:
+
+```
+INSERT INTO [ordering].[Carts] ...
+INSERT INTO [ordering].[CartItems] ...
+INSERT INTO [inventory].[StockHolds] ...
+UPDATE [inventory].[InventoryItems] ... WHERE [Id] = @p AND [RowVersion] = @p
+```
+
+That is why the ports never save: a port that saved by itself would split the use case into two
+transactions, and a failure in between would leave a hold without a cart item.
+
+This works because both modules share one database. After a module is extracted (Phases 8-9)
+there is no shared transaction any more; the same guarantee then needs events, the outbox and a
+saga with compensation (TR-30, TR-32).
+
+### 19.3 How Ordering talks to the other modules
+
+| Port (owned by Ordering) | Question | Implemented by |
+|---|---|---|
+| `IProductCatalog` | "Vendor, name and price of this product?" | Infrastructure: a query on the catalog tables, returning a `CatalogProduct` record of plain values. |
+| `IStockReservation` | "Hold N units of this product for this cart." | The Inventory module (`Application/Inventory/StockReservation`): loads its `InventoryItem` and calls `Hold(...)`. |
+
+Ordering never sees `Product` or `InventoryItem` (TR-12, ADR-031, ADR-032). The cart item stores
+a **copy** of name and price, so the cart can be shown and checked out without reading the
+Catalog again; the same copy later freezes the price on the order item (BR-04).
+
+Until login exists the customer is named in the URL (ADR-032); in Phase 4 the id comes from the
+token and the route becomes `api/v1/cart`.
+
+### 19.4 Where validation messages come from
+
+`'Quantity' must be greater than or equal to '0'.` is written by **FluentValidation**. Every
+built-in rule has a default message with placeholders that the library fills in from the rule:
+
+```csharp
+RuleFor(command => command.Quantity).GreaterThanOrEqualTo(0);
+// '{PropertyName}' must be greater than or equal to '{ComparisonValue}'.
+```
+
+The rule is ours, the wording is the library's, the JSON shape (`errors` per field) is ours
+(section 17). `.WithMessage("...")` replaces the text of one rule; `.WithName("...")` changes
+only the name shown in the message. The defaults exist in many languages and follow the
+request's culture. Custom messages are worth writing for business-specific checks ("This vendor
+already has a product with this SKU."), not for standard ones.
+
+### 19.5 Two project rules learned the hard way
+
+- **Interface members carry `public`.** `.editorconfig` has
+  `dotnet_style_require_accessibility_modifiers = always`, and warnings are errors, so
+  `Task<Cart?> GetAsync(...)` inside an interface fails the build; `public Task<Cart?>
+  GetAsync(...)` passes. (In plain C# the modifier is optional there.)
+- **Validators are `public`.** FluentValidation's assembly scan registers public validators
+  only; an `internal` one compiles and is silently never run (section 18.4).
+
+### 19.6 Interview points
+
+- "A use case that spans two modules of a monolith changes both aggregates through their own
+  domain methods and commits once; the shared unit of work makes it atomic."
+- "Modules call each other through ports owned by the caller and exchange plain values, so the
+  boundary survives a later extraction. What does not survive is the shared transaction, which
+  is where the outbox and a saga come in."
+- "The cart copies name and price from the catalog. That is deliberate denormalisation: it
+  decouples the modules and preserves what the customer saw."
+- "The server derives prices; a client sends identifiers and quantities only."
+- "Stock is reserved with a timed hold when an item enters the cart, so availability is honest
+  for other customers and an abandoned cart frees its stock by expiry."
+
+### 19.7 Vocabulary
+
+| Term | Meaning here |
+|---|---|
+| Stock hold | A timed claim of a cart on units of a product (15 minutes). |
+| Reservation | Units promised to a placed order; a hold becomes one at checkout. |
+| Atomic | All changes of the use case are stored, or none. |
+| Denormalisation | Storing a copy of a fact on purpose (name and price on the cart item). |
+| Saga | A sequence of local transactions across services with compensating steps. |
