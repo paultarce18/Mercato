@@ -1,5 +1,6 @@
 using Asp.Versioning;
 using MediatR;
+using Mercato.Application.Ordering.Carts.GetCart;
 using Mercato.Application.Ordering.Carts.SetCartItem;
 using Microsoft.AspNetCore.Mvc;
 
@@ -20,6 +21,17 @@ public sealed class CartController : ControllerBase
     public CartController(ISender sender)
     {
         this.sender = sender;
+    }
+
+    /// <summary>Returns the customer's cart grouped by vendor, with subtotals, total and expired holds flagged.</summary>
+    [HttpGet]
+    [ProducesResponseType<CartDto>(StatusCodes.Status200OK)]
+    public async Task<ActionResult<CartDto>> GetAsync(Guid customerId, CancellationToken cancellationToken)
+    {
+        // Always 200: a customer who has added nothing gets an empty cart, never a 404.
+        CartDto cart = await sender.Send(new GetCartQuery(customerId), cancellationToken).ConfigureAwait(false);
+
+        return Ok(cart);
     }
 
     /// <summary>Puts a product in the cart, or changes its quantity. Holds the stock for 15 minutes.</summary>
