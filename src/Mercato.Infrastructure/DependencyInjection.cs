@@ -3,6 +3,8 @@ using Mercato.Application.Catalog.Products;
 using Mercato.Application.Catalog.Vendors;
 using Mercato.Application.Common.Abstractions;
 using Mercato.Application.Inventory;
+using Mercato.Application.Ordering;
+using Mercato.Application.Ordering.Carts;
 using Mercato.Infrastructure.Persistence;
 using Mercato.Infrastructure.Persistence.Queries;
 using Mercato.Infrastructure.Persistence.Repositories;
@@ -33,11 +35,13 @@ public static class DependencyInjection
         services.AddScoped<ICategoryQueries, CategoryQueries>();
         services.AddScoped<IVendorQueries, VendorQueries>();
         services.AddScoped<IProductLookup, ProductLookup>(); // Inventory's view on products (TR-12).
+        services.AddScoped<IProductCatalog, ProductCatalog>(); // Ordering's view on products (TR-12).
         // Write side: repositories, and the unit of work that saves their changes.
         services.AddScoped<ICategoryRepository, CategoryRepository>();
         services.AddScoped<IVendorRepository, VendorRepository>();
         services.AddScoped<IProductRepository, ProductRepository>();
         services.AddScoped<IInventoryItemRepository, InventoryItemRepository>();
+        services.AddScoped<ICartRepository, CartRepository>();
 
         // The unit of work IS the request's DbContext: the same object the repositories use,
         // so one save writes everything they changed.

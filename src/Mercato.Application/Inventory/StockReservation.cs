@@ -1,0 +1,37 @@
+using Mercato.Application.Ordering;
+using Mercato.Domain.Inventory;
+
+namespace Mercato.Application.Inventory;
+
+/// <summary>
+/// The Inventory module's answer to <see cref="IStockReservation"/>: it loads its own aggregate
+/// and calls the domain method that holds the rule. Ordering sees only the interface (TR-12).
+/// It never saves; the calling handler does, so both modules' changes share one transaction.
+/// </summary>
+internal sealed class StockReservation : IStockReservation
+{
+    private readonly IInventoryItemRepository inventoryItemRepository;
+
+    public StockReservation(IInventoryItemRepository inventoryItemRepository)
+    {
+        this.inventoryItemRepository = inventoryItemRepository;
+    }
+
+    public async Task<DateTimeOffset> HoldAsync(
+        Guid productId,
+        Guid cartId,
+        int quantity,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        // A product whose vendor never set any stock has no record: nothing is available.
+        InventoryItem inventoryItem = await inventoryItemRepository.GetByProductIdAsync(productId, cancellationToken).ConfigureAwait(false)
+            ?? throw new InsufficientStockException(productId, quantity, 0);
+
+        // The rule lives in the aggregate: available = on hand - reserved - active holds of other carts.
+        // Throws InsufficientStockException when the quantity does not fit.
+        inventoryItem.Hold(cartId, quantity, now);
+
+        return now + InventoryItem.HoldDuration;
+    }
+}

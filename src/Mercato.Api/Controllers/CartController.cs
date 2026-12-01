@@ -1,0 +1,45 @@
+using Asp.Versioning;
+using MediatR;
+using Mercato.Application.Ordering.Carts.SetCartItem;
+using Microsoft.AspNetCore.Mvc;
+
+namespace Mercato.Api.Controllers;
+
+/// <summary>
+/// HTTP entry point for a customer's cart (FR-CA-01). Until login exists (Phase 4) the customer
+/// is named in the URL (ADR-032); afterwards the id comes from the token and the route becomes
+/// api/v1/cart.
+/// </summary>
+[ApiController]
+[ApiVersion("1.0")]
+[Route("api/v{version:apiVersion}/customers/{customerId:guid}/cart")]
+public sealed class CartController : ControllerBase
+{
+    private readonly ISender sender;
+
+    public CartController(ISender sender)
+    {
+        this.sender = sender;
+    }
+
+    /// <summary>Puts a product in the cart, or changes its quantity. Holds the stock for 15 minutes.</summary>
+    [HttpPut("items/{productId:guid}")]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    public async Task<IActionResult> SetItemAsync(
+        Guid customerId,
+        Guid productId,
+        SetCartItemRequest request,
+        CancellationToken cancellationToken)
+    {
+        // PUT, because the request states the final quantity: sending it twice leaves the same cart.
+        // Three sources become one command: customer and product from the URL, quantity from the body.
+        await sender
+            .Send(new SetCartItemCommand(customerId, productId, request.Quantity), cancellationToken)
+            .ConfigureAwait(false);
+
+        return NoContent();
+    }
+}
