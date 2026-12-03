@@ -43,4 +43,15 @@ internal sealed class StockReservation : IStockReservation
         // ReleaseHold itself is a no-op when this cart holds nothing, so the caller need not check.
         inventoryItem?.ReleaseHold(cartId);
     }
+
+    public async Task ConfirmAsync(Guid productId, Guid cartId, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        // Without a stock record there can be no hold to confirm.
+        InventoryItem inventoryItem = await inventoryItemRepository.GetByProductIdAsync(productId, cancellationToken).ConfigureAwait(false)
+            ?? throw new StockHoldNotFoundException(productId, cartId);
+
+        // Removes the hold and adds its quantity to Reserved. Throws StockHoldNotFoundException
+        // when the hold has expired in the meantime (BR-06).
+        inventoryItem.ConvertHoldToReservation(cartId, now);
+    }
 }

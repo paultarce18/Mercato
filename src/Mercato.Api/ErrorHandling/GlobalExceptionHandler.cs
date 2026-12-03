@@ -1,7 +1,6 @@
 using FluentValidation;
 using Mercato.Application.Common.Exceptions;
 using Mercato.Domain.Common;
-using Mercato.Domain.Inventory;
 using Mercato.Domain.Ordering.Exceptions;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Mvc;
@@ -56,7 +55,7 @@ internal sealed class GlobalExceptionHandler : IExceptionHandler
         // Decide the status code from the exception type (ARCHITECTURE.md §9).
         int statusCode = exception switch
         {
-            NotFoundException or VendorOrderNotFoundException or StockHoldNotFoundException => StatusCodes.Status404NotFound,
+            NotFoundException or VendorOrderNotFoundException => StatusCodes.Status404NotFound,
             MercatoException => StatusCodes.Status409Conflict,
             _ => StatusCodes.Status500InternalServerError,
         };

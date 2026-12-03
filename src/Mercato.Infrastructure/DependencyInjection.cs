@@ -5,6 +5,9 @@ using Mercato.Application.Common.Abstractions;
 using Mercato.Application.Inventory;
 using Mercato.Application.Ordering;
 using Mercato.Application.Ordering.Carts;
+using Mercato.Application.Ordering.Orders;
+using Mercato.Application.Payments;
+using Mercato.Infrastructure.Payments;
 using Mercato.Infrastructure.Persistence;
 using Mercato.Infrastructure.Persistence.Queries;
 using Mercato.Infrastructure.Persistence.Repositories;
@@ -43,6 +46,11 @@ public static class DependencyInjection
         services.AddScoped<IProductRepository, ProductRepository>();
         services.AddScoped<IInventoryItemRepository, InventoryItemRepository>();
         services.AddScoped<ICartRepository, CartRepository>();
+        services.AddScoped<IOrderRepository, OrderRepository>();
+        services.AddScoped<IPaymentRepository, PaymentRepository>();
+
+        // External systems (simulated in V1). Stateless, so one instance serves the whole application.
+        services.AddSingleton<IPaymentGateway, SimulatedPaymentGateway>();
 
         // The unit of work IS the request's DbContext: the same object the repositories use,
         // so one save writes everything they changed.

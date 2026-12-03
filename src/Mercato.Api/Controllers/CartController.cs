@@ -1,5 +1,6 @@
 using Asp.Versioning;
 using MediatR;
+using Mercato.Application.Ordering.Carts.Checkout;
 using Mercato.Application.Ordering.Carts.GetCart;
 using Mercato.Application.Ordering.Carts.RemoveCartItem;
 using Mercato.Application.Ordering.Carts.SetCartItem;
@@ -67,5 +68,31 @@ public sealed class CartController : ControllerBase
 
         // 204 also when the product was not in the cart: the caller wanted it gone, and it is.
         return NoContent();
+    }
+
+    /// <summary>Turns the cart into a paid order, split per vendor, and empties the cart.</summary>
+    [HttpPost("checkout")]
+    [ProducesResponseType<CheckoutResult>(StatusCodes.Status201Created)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    public async Task<ActionResult<CheckoutResult>> CheckoutAsync(
+        Guid customerId,
+        CheckoutRequest request,
+        CancellationToken cancellationToken)
+    {
+        // POST, not PUT: checkout is an action that creates something new each time it succeeds.
+        CheckoutCommand command = new(
+            customerId,
+            request.Recipient,
+            request.Street,
+            request.PostalCode,
+            request.City,
+            request.Country);
+
+        CheckoutResult result = await sender.Send(command, cancellationToken).ConfigureAwait(false);
+
+        // 201 Created: the new resource is the order; its address goes into the Location header.
+        return Created($"/api/v1/customers/{customerId}/orders/{result.OrderId}", result);
     }
 }

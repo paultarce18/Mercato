@@ -2,6 +2,7 @@ using FluentValidation;
 using Mercato.Application.Common.Behaviours;
 using Mercato.Application.Inventory;
 using Mercato.Application.Ordering;
+using Mercato.Application.Payments;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Mercato.Application;
@@ -43,8 +44,9 @@ public static class DependencyInjection
         // The clock every class asks for instead of calling DateTime.UtcNow (GeneralRules §6, BR-14).
         services.AddSingleton(TimeProvider.System);
 
-        // Cross-module ports implemented inside the Application layer: Ordering asks, Inventory answers (TR-12).
+        // Cross-module ports implemented inside the Application layer: Ordering asks, Inventory and Payments answer (TR-12).
         services.AddScoped<IStockReservation, StockReservation>();
+        services.AddScoped<IPaymentService, PaymentService>();
 
         return services;
     }

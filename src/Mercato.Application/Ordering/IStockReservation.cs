@@ -28,4 +28,12 @@ public interface IStockReservation
     /// Does nothing when there is no such hold or the product has no stock record.
     /// </summary>
     public Task ReleaseHoldAsync(Guid productId, Guid cartId, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Checkout: turns the cart's hold on this product into a reservation for the placed order (FR-IN-05).
+    /// </summary>
+    /// <exception cref="Mercato.Domain.Inventory.StockHoldNotFoundException">
+    /// The cart has no active hold on the product: it expired or never existed (BR-06). Mapped to HTTP 409.
+    /// </exception>
+    public Task ConfirmAsync(Guid productId, Guid cartId, DateTimeOffset now, CancellationToken cancellationToken);
 }
