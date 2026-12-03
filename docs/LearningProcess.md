@@ -2473,3 +2473,199 @@ already has a product with this SKU."), not for standard ones.
 | Atomic | All changes of the use case are stored, or none. |
 | Denormalisation | Storing a copy of a fact on purpose (name and price on the cart item). |
 | Saga | A sequence of local transactions across services with compensating steps. |
+
+---
+
+## 20. Finishing the cart: shaped reads, DELETE, URL design and the last-unit race (Phase 3)
+
+**Question:** How is a nested response such as the cart built? What does DELETE mean and why
+does removing something twice succeed? How is a route such as
+`api/v1/customers/{customerId}/cart` designed, and are there rules for action method names?
+What happens in the code when two customers want the last unit?
+
+**Short answer:** a read model is shaped for the screen, not for the tables. DELETE states an
+end result, so repeating it is harmless. URLs name resources, verbs say what to do with them.
+The last-unit race is detected by the database (`rowversion`), translated into an application
+exception and resolved by running the use case again on fresh data.
+
+### 20.1 A shaped read: the cart (FR-CA-02, FR-CA-04)
+
+```json
+{
+  "cartId": "...",
+  "vendors": [
+    { "vendorId": "...", "items": [ { "productName": "MX Master 3", "unitPrice": 40.00, "quantity": 1,
+                                      "lineTotal": 40.00, "isHoldExpired": false } ], "subtotal": 40.00 }
+  ],
+  "total": 40.00, "currency": "EUR", "hasExpiredItems": false
+}
+```
+
+- **Nested and grouped**, although the tables are flat: three DTO levels (`CartDto` →
+  `CartVendorGroupDto` → `CartItemDto`).
+- **Calculated, not stored:** `lineTotal`, `subtotal`, `total`, `isHoldExpired` have no columns.
+  A stored copy can drift from the data it summarises.
+- **Grouping in C#:** SQL's `GROUP BY` collapses rows into totals; it cannot return groups that
+  still contain their rows. One simple query loads the rows, `GroupBy` shapes them in memory.
+- **Time in a read:** "is the hold expired" depends on now, so the handler passes the injected
+  clock's time to the query.
+- **Empty state is 200:** a customer without a cart row gets an empty cart (`cartId: null`,
+  `vendors: []`), not a 404. For a singleton resource "nothing yet" is a normal state.
+
+**An exception to ADR-028.** Other query classes project straight from SQL into the DTO.
+`CartQueries` loads the aggregate with `AsNoTracking()` and asks it for the values
+(`item.LineTotal`, `cart.GetTotal()`, `item.IsHoldExpiredAt(now)`), because those are rules that
+already live in the aggregate; writing them again in a projection gives two copies that drift.
+
+| | Tracked load | `AsNoTracking()` load | Projection |
+|---|---|---|---|
+| Returns | Aggregate | Aggregate | DTO |
+| Snapshot for change detection | Yes | No | No |
+| Use for | Writes | Reads that need the aggregate's own rules | All other reads |
+
+### 20.2 DELETE and idempotency
+
+```
+DELETE /api/v1/customers/{customerId}/cart/items/{productId}        → 204
+```
+
+- **DELETE has no body**; everything it needs is in the URL.
+- **It states an end result** ("this product is not in my cart"). If the product, or the whole
+  cart, is not there, that result already holds, so the answer is still 204. A second identical
+  request sends no `DELETE` or `UPDATE` at all.
+- **Why it matters:** clients, proxies and gateways retry requests whose response was lost. An
+  idempotent request can be retried blindly; a non-idempotent one (POST) cannot.
+- **Children are removed through the root.** The handler calls `cart.RemoveItem(productId)`;
+  EF Core notices that a child left the collection and sends `DELETE FROM [ordering].[CartItems]`.
+  No code deletes child rows directly.
+- **Remove is its own use case**, not "set quantity to 0": different intentions, different
+  verbs, simpler handlers.
+- Releasing the hold explicitly returns the stock at once; expiry is only the fallback for
+  abandoned carts.
+
+### 20.3 Designing a URL
+
+```
+api / v{version} / customers / {customerId:guid} / cart / items / {productId:guid}
+```
+
+| Segment | Question it answers |
+|---|---|
+| `api` | How is the API separated from other things the server hosts? |
+| `v1` | Which version of the contract? |
+| `customers` | Which collection? Plural noun. |
+| `{customerId:guid}` | Which one? The constraint rejects anything that is not a GUID. |
+| `cart` | What inside it? Singular: a customer has exactly one active cart, so no cart id. |
+| `items/{productId}` | Which line? Identified by product, because a product is in a cart at most once. |
+
+Rules: URLs name things and HTTP verbs say what to do with them (no `/addToCart`); plural for
+collections, singular for "the one and only"; nesting shows ownership, two or three levels at
+most; lowercase; an id appears only where the client really has to choose. The
+`customers/{customerId}` part exists only until login (ADR-032); afterwards the route is
+`api/v1/cart` and the server derives whose cart it is.
+
+### 20.4 Action method names
+
+Routing looks only at the attributes (`[HttpGet]`, `[Route]`); the method name can be anything.
+It matters to people, to the OpenAPI operation id and to helpers such as `CreatedAtAction`.
+
+| Convention | Example |
+|---|---|
+| Name the use case, not the HTTP verb | `ListAsync`, `GetByIdAsync`, `CreateAsync`, `UpdateAsync` |
+| Do not repeat the controller's resource | `CreateAsync` in `ProductsController` |
+| Add a noun when the action is about something else | `SetItemAsync`, `RemoveItemAsync`, `ChangePriceAsync` |
+| `Async` suffix on methods returning a `Task` | GeneralRules §6 |
+
+Trap: ASP.NET Core strips the `Async` suffix from action names, so
+`CreatedAtAction(nameof(GetByIdAsync), ...)` finds no action at runtime. The create actions
+therefore build the `Location` URL by hand.
+
+### 20.5 The last-unit race, end to end (FR-IN-04)
+
+The data was already safe after Phase 2: every stock change is
+`UPDATE ... WHERE [RowVersion] = @read`, and the second of two racing saves changes 0 rows.
+Step 9d made the *outcome* right as well.
+
+```
+Ana:  load (available 1) → hold → save ✔                                   → 204
+Bob:  load (available 1) → hold → save ✘ conflict
+      retry: load (available 0) → hold → InsufficientStockException        → 409 "only 0 available"
+```
+
+**1. Translate at the boundary.** `MercatoDbContext.SaveChangesAsync` is overridden; it is the
+one place every save passes through.
+
+| Database says | Thrown instead | HTTP |
+|---|---|---|
+| `DbUpdateConcurrencyException` (0 rows matched the `RowVersion`) | `ConcurrencyConflictException` | 409 after the last retry |
+| `DbUpdateException` with SQL Server error 2601 or 2627 (unique violation) | `DuplicateException` | 409 |
+
+Application code never sees an EF Core type (TR-03). `DbUpdateConcurrencyException` derives
+from `DbUpdateException`, so it must be caught first.
+
+**2. Retry in one place.** `ConcurrencyRetryBehaviour` is the innermost MediatR behaviour:
+
+```
+[Logging] → [Validation] → [ConcurrencyRetry] → Handler
+```
+
+```csharp
+catch (ConcurrencyConflictException exception) when (attempt < MaxAttempts)
+{
+    logger.LogWarning(exception, "Concurrency conflict in {RequestName}, attempt {Attempt} of {MaxAttempts}; running it again", ...);
+    unitOfWork.DiscardChanges();      // ChangeTracker.Clear(): forget the stale objects
+    attempt++;
+}
+```
+
+- **`DiscardChanges()` is essential.** After a failed save the `DbContext` still tracks the
+  stale objects; without clearing it the repositories would return the same objects and the
+  retry would fail in the same way.
+- **The whole handler runs again**, so the domain rule decides on current data. The loser gets
+  a business answer, not a technical one.
+- **Bounded** (3 attempts): unlimited retries turn contention into an outage.
+- **Safe to repeat**, because the failed attempt wrote nothing: one save is one transaction.
+- The exception filter `when (attempt < MaxAttempts)` lets the last failure travel on to the
+  global handler.
+
+**3. Proving it.** A forced conflict (breakpoint before the save, an `UPDATE ... SET OnHand =
+OnHand` in SSMS to move the `RowVersion`, continue) shows the warning and a successful second
+attempt. Ten parallel requests from ten customers for a product with one unit give exactly one
+204 and nine 409s, and one row in `inventory.StockHolds`.
+
+| Layer | Its job in the race |
+|---|---|
+| Domain (`InventoryItem.Hold`) | The rule: available = on hand − reserved − other carts' active holds. |
+| Database (`rowversion`, unique indexes) | The guarantee when two requests run at the same instant. |
+| Infrastructure (`SaveChangesAsync`) | Translation into application exceptions. |
+| Application (`ConcurrencyRetryBehaviour`) | Resolution: reload and decide again. |
+| API (`GlobalExceptionHandler`) | A 409 with a readable message for what remains. |
+
+### 20.6 Interview points
+
+- "A read model is designed for its consumer: nested, grouped, with calculated totals. Derived
+  values are computed on read unless there is a measured reason to store them."
+- "`AsNoTracking` for reads: no change-tracking snapshot, less memory and time."
+- "GET, PUT and DELETE are idempotent, POST is not. That decides what clients and gateways may
+  retry, and it is why deleting something already gone returns success."
+- "Resource-oriented URLs: nouns, plural collections, nesting for ownership, ids only where the
+  client has a real choice."
+- "Optimistic concurrency detects a conflict; a retry policy resolves it. The retry must reload
+  state, be bounded, and repeat the whole unit of work."
+- "ORM and database exceptions are translated at the persistence boundary, so the application
+  layer has no dependency on them."
+- "Uniqueness and 'last unit' rules are enforced by the database, because a check in code has a
+  gap between read and write. The application's job is to turn the database's refusal into a
+  correct answer."
+
+### 20.7 Vocabulary
+
+| Term | Meaning here |
+|---|---|
+| Read model | Data shaped for display, independent of how it is stored. |
+| `AsNoTracking` | Load entities without a change-tracking snapshot. |
+| Singleton resource | A resource of which the caller has exactly one (`/cart`), so its URL has no id. |
+| Idempotent | Repeating the request leaves the same state as doing it once. |
+| Exception filter | `catch (X) when (condition)`: catch only if the condition holds. |
+| Retry policy | Rules for repeating a failed operation: what, how often, with what delay. |
+| Contention | Many requests competing for the same row. |

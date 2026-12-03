@@ -779,7 +779,20 @@ indexes for "this must exist only once", transactions for "all or nothing". A ch
 application code alone ("is stock available?") is never enough when two requests race, because
 the data can change between the read and the write.
 
-From `LearningProcess.md` section 10.
+**What the application does with a refusal (Mercato, ADR-033).** The database only says no;
+the application turns that into an answer.
+
+| SQL Server | EF Core exception | Application exception | Then |
+|---|---|---|---|
+| `UPDATE` / `DELETE` with `WHERE RowVersion = @read` matched 0 rows | `DbUpdateConcurrencyException` | `ConcurrencyConflictException` | The use case is run again on fresh data, at most 3 times; then 409. |
+| Error 2601 (duplicate key in a unique index) or 2627 (unique constraint) | `DbUpdateException` | `DuplicateException` | 409. |
+| Error 547 (foreign key or check constraint) | `DbUpdateException` | none | 500: a bug, validation should have prevented it. |
+| Error 1205 (deadlock victim) | `SqlException` | none yet | Would be retried like a conflict. |
+
+To move a row's `rowversion` by hand while testing: `UPDATE inventory.InventoryItems SET OnHand
+= OnHand WHERE ProductId = @id;` writes the same value back, and the version still changes.
+
+From `LearningProcess.md` sections 10 and 20.5.
 
 ## 23. Parameters and SQL injection
 
