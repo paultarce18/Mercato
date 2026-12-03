@@ -8,4 +8,11 @@ public interface IUnitOfWork
 {
     /// <summary>Saves all pending changes and returns the number of rows written.</summary>
     public Task<int> SaveChangesAsync(CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Forgets every object loaded or changed in this request without saving anything.
+    /// Used before a use case is run again after a concurrency conflict, so that the second
+    /// attempt reads fresh data instead of the stale objects of the first.
+    /// </summary>
+    public void DiscardChanges();
 }

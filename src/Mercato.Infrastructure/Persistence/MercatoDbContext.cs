@@ -1,4 +1,5 @@
 using Mercato.Application.Common.Abstractions;
+using Mercato.Application.Common.Exceptions;
 using Mercato.Domain.Catalog;
 using Mercato.Domain.Common;
 using Mercato.Domain.Inventory;
@@ -6,6 +7,7 @@ using Mercato.Domain.Notifications;
 using Mercato.Domain.Ordering;
 using Mercato.Domain.Payments;
 using Mercato.Domain.Shipping;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 
 namespace Mercato.Infrastructure.Persistence;
@@ -18,6 +20,10 @@ namespace Mercato.Infrastructure.Persistence;
 /// </summary>
 public sealed class MercatoDbContext : DbContext, IUnitOfWork
 {
+    // SQL Server error numbers for "this value already exists".
+    private const int DuplicateKeyInUniqueIndex = 2601;
+    private const int UniqueConstraintViolation = 2627;
+
     /// <summary>
     /// The options carry the connection string and the SQL Server provider. They are supplied by
     /// dependency injection when the context is registered in the Api project, never set here.
@@ -48,6 +54,33 @@ public sealed class MercatoDbContext : DbContext, IUnitOfWork
     public DbSet<Shipment> Shipments => Set<Shipment>();
 
     public DbSet<Notification> Notifications => Set<Notification>();
+
+    /// <summary>
+    /// The one place every save goes through. Database exceptions that the application can react
+    /// to are translated here into application exceptions, so that handlers and behaviours do
+    /// not need to know EF Core or SQL Server (TR-03). Everything else travels on unchanged.
+    /// </summary>
+    public override async Task<int> SaveChangesAsync(bool acceptAllChangesOnSuccess, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            return await base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken).ConfigureAwait(false);
+        }
+        catch (DbUpdateConcurrencyException exception)
+        {
+            // An UPDATE or DELETE with "WHERE RowVersion = @read" matched no row: another request
+            // changed the row first (TR-43). Must be caught before DbUpdateException, its base type.
+            throw new ConcurrencyConflictException(exception);
+        }
+        catch (DbUpdateException exception) when (exception.InnerException is SqlException { Number: DuplicateKeyInUniqueIndex or UniqueConstraintViolation })
+        {
+            // A unique index or constraint rejected the row: it exists already.
+            throw new DuplicateException(exception);
+        }
+    }
+
+    /// <summary>Forgets everything this context has loaded or changed, without saving (see IUnitOfWork).</summary>
+    public void DiscardChanges() => ChangeTracker.Clear();
 
     /// <summary>Called once by EF when it builds its model of tables, columns and keys.</summary>
     protected override void OnModelCreating(ModelBuilder modelBuilder)
