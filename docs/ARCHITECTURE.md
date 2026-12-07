@@ -4,8 +4,8 @@
 > (how and when it is built). This file describes **how the system is structured**: deployables,
 > projects, modules, dependencies, data flow, data ownership and cross-cutting concerns.
 > Diagrams are Mermaid (rendered by GitHub and VS Code).
-> Status: **draft v0.1** (Phase 1). Updated whenever a phase changes the structure.
-> Last updated: 2026-11-03
+> Status: **v0.3** (Phase 3: API core built; §5.3 and §6 describe the application layer as built). Updated whenever a phase changes the structure.
+> Last updated: 2026-12-08
 
 Technical requirement IDs: `TR-<nn>`. Architecture tests (Phase 11) enforce the ones marked ⚙.
 
@@ -417,6 +417,78 @@ Ids only, no foreign key (other module, TR-12); kept consistent by the handlers 
   Shipments.VendorOrderId                                        → VendorOrder (Ordering)
 ```
 
+### 5.3 Application, Infrastructure and Api as built (Phase 3)
+
+The §5 tree is the plan; this is what Phase 3 produced (ADR-026…034).
+
+```
+Mercato.Application/
+├─ DependencyInjection.cs            AddApplication(): MediatR + behaviours, validators, TimeProvider,
+│                                    cross-module port implementations
+├─ Common/
+│  ├─ Abstractions/                  IUnitOfWork (SaveChangesAsync, DiscardChanges)
+│  ├─ Behaviours/                    LoggingBehaviour → ValidationBehaviour → ConcurrencyRetryBehaviour
+│  ├─ Exceptions/                    NotFoundException, ConcurrencyConflictException, DuplicateException
+│  └─ Models/                        PagedResult<T>
+├─ Catalog/
+│  ├─ Categories/                    ICategoryRepository, ICategoryQueries, CreateCategory/, ListCategories/
+│  ├─ Vendors/                       IVendorRepository, IVendorQueries, CreateVendor/
+│  └─ Products/                      IProductRepository, IProductQueries, CreateProduct/, UpdateProduct/,
+│                                    ChangeProductPrice/, SetProductActive/, GetProductById/, ListProducts/
+├─ Inventory/                        IInventoryItemRepository, IProductLookup (port to Catalog),
+│                                    StockReservation (implements Ordering's port), SetStock/
+├─ Ordering/                         IProductCatalog, IStockReservation, IPaymentService, IShippingService
+│  ├─ Carts/                         ICartRepository, ICartQueries, SetCartItem/, RemoveCartItem/, GetCart/, Checkout/
+│  ├─ Orders/                        IOrderRepository, IOrderQueries, OrderNumberGenerator, ListOrders/, GetOrder/
+│  └─ VendorOrders/                  ShipVendorOrder/
+├─ Payments/                         PaymentService (implements Ordering's port), IPaymentGateway, IPaymentRepository
+└─ Shipping/                         ShippingService (implements Ordering's port), IShipmentRepository
+
+Mercato.Infrastructure/
+├─ DependencyInjection.cs            AddInfrastructure(): DbContext, repositories, query classes, gateway
+├─ Payments/SimulatedPaymentGateway.cs
+└─ Persistence/
+   ├─ MercatoDbContext.cs            also IUnitOfWork; translates concurrency and unique-index errors
+   ├─ Configurations/  Migrations/  Seeding/
+   ├─ Repositories/                  one per aggregate root (write side, tracked aggregates)
+   └─ Queries/                       one per query port (read side), plus ProductLookup, ProductCatalog
+
+Mercato.Api/
+├─ Program.cs                        composition root: registrations, pipeline order
+├─ Controllers/                      one controller per resource + request records
+├─ ErrorHandling/GlobalExceptionHandler.cs
+└─ Middleware/CorrelationIdMiddleware.cs
+```
+
+One use case = one folder with the message (command or query), its handler, a validator where
+input needs checking, and DTOs for reads (TR-11). Handlers, validators and behaviours are found
+by assembly scanning; ports are registered by hand.
+
+**Write side:** command → validator → handler → repository (tracked aggregate) → domain method →
+`IUnitOfWork.SaveChangesAsync` called by the handler (ADR-029). **Read side:** query → handler →
+query port → DTO; lists are SQL projections, the cart and the order detail load the aggregate
+with `AsNoTracking` because they need its calculated values (ADR-028 and its noted exception).
+
+**Cross-module calls (TR-12)** go through ports owned by the calling module and exchange plain
+values (ADR-031, ADR-032):
+
+| Caller | Port | Answered by |
+|---|---|---|
+| Inventory | `IProductLookup` | Infrastructure query on the catalog |
+| Ordering | `IProductCatalog` | Infrastructure query on the catalog |
+| Ordering | `IStockReservation` | Inventory (`StockReservation` → `InventoryItem`) |
+| Ordering | `IPaymentService` | Payments (`PaymentService` → `Payment`, `IPaymentGateway`) |
+| Ordering | `IShippingService` | Shipping (`ShippingService` → `Shipment`) |
+
+No port saves. All repositories share the request's `MercatoDbContext`, so one save writes the
+changes of several modules in one transaction (cart + stock hold; order + reservations +
+payment; vendor order + stock + shipment). After a module is extracted that transaction no
+longer exists and the same steps become events and a saga (§7, §12).
+
+**Until Phase 4** the caller's identity comes from the request: `vendorId` in the body of
+`POST /products`, `customerId` and `vendorId` in the URLs of cart, order and vendor-order
+endpoints (ADR-030, ADR-032).
+
 ---
 
 ## 6. Request flow (synchronous)
@@ -447,11 +519,18 @@ sequenceDiagram
 
 | ID | Rule |
 |---|---|
-| TR-20 | **CQRS, in-process:** every use case is a command (writes) or a query (reads) with exactly one handler. Mediator: MediatR or a hand-written one (open question, Phase 3). Queries may bypass the domain and read via EF projections. |
+| TR-20 | **CQRS, in-process:** every use case is a command (writes) or a query (reads) with exactly one handler. Mediator: MediatR (ADR-026). Queries bypass the domain and read via EF projections behind query ports (ADR-028). |
 | TR-21 | **Pipeline behaviours** (cross-cutting around handlers): validation (FluentValidation), logging, transaction/unit-of-work for commands, tenancy enforcement. |
 | TR-22 | **Middleware** (cross-cutting around HTTP): correlation ID, request logging, global exception → ProblemDetails, authentication/authorisation, rate limiting (gateway from P9). |
 | TR-23 | **API shape:** REST, versioned by URL segment (`/api/v1`), `Asp.Versioning`, OpenAPI document per version, RFC 9457 ProblemDetails for all errors, pagination via `page`/`pageSize` with total count. |
 | TR-24 | Domain events are raised inside aggregates and dispatched after the aggregate is saved (same transaction); integration events are written to the **outbox table** in the same transaction and published by the Worker. |
+
+**As built in Phase 3.** Behaviours, in order: logging, validation, concurrency retry. There is
+no transaction behaviour: the handler calls `SaveChangesAsync` itself (ADR-029), and tenancy is
+checked in handlers and queries until authentication exists. Middleware, in order: correlation
+ID, Serilog request logging, exception handler, HTTPS redirection, controllers. Controllers, not
+minimal APIs (ADR-027). Domain events are raised by the aggregates but not dispatched yet; that
+arrives with the outbox in Phase 8 (ADR-034).
 
 ---
 
@@ -531,15 +610,15 @@ flowchart LR
 |---|---|---|
 | **Authentication** | P4: ASP.NET Core Identity + own JWT (access 15 min, refresh 7 days, rotation). P7: Keycloak OIDC, Authorization Code + PKCE in Angular; API validates Keycloak JWTs; service-to-service via client-credentials tokens. | 4, 7 |
 | **Authorisation** | Role claims → ASP.NET policies (`RequireVendor`, `RequireSupport`…); resource-based checks for ownership; vendor tenancy enforced in Application (TR-15). | 4 |
-| **Validation** | FluentValidation on commands/queries via pipeline behaviour → 400 ProblemDetails with field errors. | 3 |
-| **Errors** | Domain exceptions derive from `MercatoException`; global middleware maps: `NotFound*` → 404, `Validation` → 400, `Concurrency` → 409, `Forbidden` → 403, rest → 500 with correlation id. | 3 |
-| **Logging** | `ILogger<T>` + Serilog, JSON to console, Seq sink in Development; correlation id enricher; levels per `GeneralRules.md` §8. | 3 |
+| **Validation** | FluentValidation on commands/queries via pipeline behaviour → 400 ProblemDetails with field errors; checks that need stored data (existence, uniqueness) use `MustAsync` against query ports; state-dependent rules stay in the domain (409). | 3 |
+| **Errors** | Domain and application exceptions derive from `MercatoException`; `GlobalExceptionHandler` maps to RFC 9457 ProblemDetails: validation → 400, `NotFoundException` → 404, every other `MercatoException` (business rule, concurrency conflict, duplicate) → 409, rest → 500 with trace id and no internals. `Forbidden` → 403 arrives with Phase 4. | 3 |
+| **Logging** | `ILogger<T>` + Serilog, configured in `appsettings`; console sink with the correlation id in every line (Seq sink from Phase 6); request logging middleware and a logging behaviour per use case; identifiers only, no payloads; levels per `GeneralRules.md` §8. | 3 |
 | **Tracing/metrics** | OpenTelemetry: ASP.NET, HttpClient, EF Core, Kafka instrumentation; OTLP exporter (Aspire dashboard or Jaeger locally). | 10 |
 | **Resilience** | Polly via `Microsoft.Extensions.Http.Resilience` for outgoing HTTP; retry with jitter; circuit breaker for the simulated provider. | 10 |
 | **Caching** | Redis (`IDistributedCache` / `HybridCache`) for catalog reads; explicit invalidation on product change. | 10 |
 | **Health** | `/health/live`, `/health/ready` (DB, Kafka, Redis checks) per deployable. | 10 |
 | **Configuration** | `appsettings.json` (defaults) → `appsettings.{Env}.json` → environment variables → `dotnet user-secrets` in Development. No secrets in Git (GR-31). | 1–3 |
-| **API docs** | OpenAPI per version, Swagger UI / Scalar in Development only. | 3 |
+| **API docs** | OpenAPI document per API version (`/openapi/v1.json`) and the Scalar page (`/scalar`), both in Development only. | 3 |
 | **Real-time** | SignalR hub in Notifications service; Angular client with token auth. | 9 |
 
 ---
@@ -600,8 +679,8 @@ endpoints through the gateway. Nothing else changes.
 
 ## 14. Open technical questions
 
-- Mediator: MediatR (license change in v13) vs. hand-written `ISender` — Phase 3.
-- Controllers vs. minimal APIs with endpoint groups — Phase 3 (leaning minimal APIs + `Asp.Versioning.Http`).
+- ~~Mediator: MediatR vs. hand-written `ISender`~~ — resolved in Phase 3: MediatR (ADR-026).
+- ~~Controllers vs. minimal APIs~~ — resolved in Phase 3: controllers with `Asp.Versioning.Mvc` (ADR-027).
 - Scheduled jobs: plain `BackgroundService` with `PeriodicTimer` vs. Quartz.NET — Phase 8.
 - Angular API client: NSwag/openapi-generator vs. hand-written — Phase 5.
 - Keycloak vs. Entra ID for the cloud deployment — Phase 14.

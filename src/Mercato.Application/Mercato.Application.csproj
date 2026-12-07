@@ -1,6 +1,11 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
+    <PackageReference Include="FluentValidation.DependencyInjectionExtensions" />
+    <PackageReference Include="MediatR" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\Mercato.Contracts\Mercato.Contracts.csproj" />
     <ProjectReference Include="..\Mercato.Domain\Mercato.Domain.csproj" />
   </ItemGroup>

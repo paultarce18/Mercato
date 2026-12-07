@@ -2,7 +2,7 @@
 
 > Online marketplace with multi-vendor order fulfillment.
 > Modular monolith core + extracted microservices. Portfolio / learning project.
-> Last updated: 2026-10-29
+> Last updated: 2026-12-08
 
 ## 1. Goal
 
@@ -69,7 +69,7 @@ Each has its own database, container and pipeline, and references only `Mercato.
 ## 5. Technology stack (all free)
 
 ### Backend
-.NET 10, ASP.NET Core Web API, C#, CQRS + MediatR (or hand-written mediator), FluentValidation.
+.NET 10, ASP.NET Core Web API (controllers), C#, CQRS with MediatR and pipeline behaviours, FluentValidation.
 
 ### Frontend
 Angular (current major), standalone components, signals, Angular Material, HTTP interceptors, route guards, lazy-loaded features, `angular-oauth2-oidc`, SignalR client.
@@ -78,7 +78,7 @@ Angular (current major), standalone components, signals, Angular Material, HTTP 
 Phase 4: ASP.NET Core Identity + own JWT with refresh tokens. Phase 7: Keycloak (OAuth2/OIDC, Authorization Code + PKCE). Role-, policy- and resource-based authorization.
 
 ### API
-`Asp.Versioning`, OpenAPI/Swagger per version, ProblemDetails, custom middleware (exception handling, correlation ID, request logging, rate limiting), health checks, Polly resilience.
+`Asp.Versioning`, OpenAPI document per version with the Scalar page, ProblemDetails, custom middleware (exception handling, correlation ID, request logging, rate limiting), health checks, Polly resilience.
 
 ### Messaging & background processing
 Kafka in Docker (Kafka protocol — Azure Event Hubs compatible), outbox pattern, `BackgroundService` / Quartz in the Worker.
@@ -124,7 +124,7 @@ Phases 1–7 build the monolith; 8–9 extract the services afterwards, delibera
 |---|-------|-----------|--------|--------------|
 | 1 | Setup & solution structure | Solution with core projects, shared build props, Git repo on GitHub, Angular skeleton | Done 2026-10-29 (test projects deferred to Phase 11) | Phase 1 chat; DECISIONS.md phase log |
 | 2 | Domain model & database | Aggregates, EF Core, SQL Server in Docker, first migration, seed data, SSMS connected | Done 2026-11-08 | DECISIONS.md phase log (ADR-008…025); DBArchitecture.md |
-| 3 | API core | CQRS handlers, validation, versioning, OpenAPI UI, middleware, ProblemDetails, logging | | |
+| 3 | API core | CQRS handlers, validation, versioning, OpenAPI UI, middleware, ProblemDetails, logging | Done 2026-12-08 (V1 path from catalogue to shipped order; remaining admin use cases move to Phase 4) | DECISIONS.md phase log (ADR-026…034); LearningProcess.md §8–21; SQLLearning.md |
 | 4 | Auth v1 (Identity + JWT) | Identity, JWT + refresh tokens, roles & policies, vendor tenancy rules | | |
 | 5 | Angular app | Layout, login, catalog/cart/orders screens per role, interceptors, guards | | |
 | 6 | Docker | Dockerfiles, compose with SQL/Kafka/Redis/Seq + API + Web | | |
@@ -144,5 +144,5 @@ Mobile app, real payment provider, real email delivery (logged instead), invoici
 
 ## 9. Open questions
 
-- MediatR vs. hand-written mediator (decide in Phase 3).
+- ~~MediatR vs. hand-written mediator~~ — resolved in Phase 3: MediatR (ADR-026).
 - Keycloak vs. Entra ID for the cloud deployment (decide in Phase 14).
