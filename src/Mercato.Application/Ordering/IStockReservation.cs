@@ -36,4 +36,10 @@ public interface IStockReservation
     /// The cart has no active hold on the product: it expired or never existed (BR-06). Mapped to HTTP 409.
     /// </exception>
     public Task ConfirmAsync(Guid productId, Guid cartId, DateTimeOffset now, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// A vendor shipped: the units leave the warehouse, so both the reservation and the stock on
+    /// hand go down by <paramref name="quantity"/> (FR-IN-05).
+    /// </summary>
+    public Task ShipAsync(Guid productId, int quantity, CancellationToken cancellationToken);
 }

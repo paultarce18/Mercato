@@ -54,4 +54,14 @@ internal sealed class StockReservation : IStockReservation
         // when the hold has expired in the meantime (BR-06).
         inventoryItem.ConvertHoldToReservation(cartId, now);
     }
+
+    public async Task ShipAsync(Guid productId, int quantity, CancellationToken cancellationToken)
+    {
+        // An ordered product always has a stock record: its units were reserved at checkout.
+        // A missing record is therefore corrupt data, not a user error.
+        InventoryItem inventoryItem = await inventoryItemRepository.GetByProductIdAsync(productId, cancellationToken).ConfigureAwait(false)
+            ?? throw new InvalidOperationException($"Product {productId} has reserved units but no stock record.");
+
+        inventoryItem.Ship(quantity);
+    }
 }
