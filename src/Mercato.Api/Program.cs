@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using Asp.Versioning;
 using Mercato.Api.ErrorHandling;
 using Mercato.Api.Middleware;
@@ -31,7 +32,13 @@ builder.Services
 builder.Services.AddProblemDetails(); // The standard JSON error format (RFC 9457).
 builder.Services.AddExceptionHandler<GlobalExceptionHandler>(); // Our class that maps exceptions to it (TR-22).
 builder.Services.AddInfrastructure(builder.Configuration);
-builder.Services.AddControllers(); // Finds the controller classes in this project.
+// Finds the controller classes in this project. Enums are written to JSON as their names ("Paid"),
+// not as numbers, so the API contract does not depend on the order of the enum members.
+builder.Services.AddControllers()
+    .AddJsonOptions(options => options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter()));
+
+// The same setting for the OpenAPI document, which reads its JSON options from here.
+builder.Services.ConfigureHttpJsonOptions(options => options.SerializerOptions.Converters.Add(new JsonStringEnumConverter()));
 // Application layer: MediatR and (later) validators and behaviours.
 builder.Services.AddApplication(builder.Configuration["MediatR:LicenseKey"]);
 

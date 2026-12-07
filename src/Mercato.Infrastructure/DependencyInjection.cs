@@ -40,6 +40,7 @@ public static class DependencyInjection
         services.AddScoped<IProductLookup, ProductLookup>(); // Inventory's view on products (TR-12).
         services.AddScoped<IProductCatalog, ProductCatalog>(); // Ordering's view on products (TR-12).
         services.AddScoped<ICartQueries, CartQueries>();
+        services.AddScoped<IOrderQueries, OrderQueries>();
         // Write side: repositories, and the unit of work that saves their changes.
         services.AddScoped<ICategoryRepository, CategoryRepository>();
         services.AddScoped<IVendorRepository, VendorRepository>();
