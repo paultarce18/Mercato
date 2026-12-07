@@ -865,7 +865,34 @@ Only the DTO's columns, nothing tracked.
 What to look for in generated SQL: a missing `WHERE` (a whole table loaded), `SELECT` of columns
 nobody uses, and **N+1**: a loop that sends one query per item instead of one join.
 
-From `LearningProcess.md` sections 12, 15.5 and 18.
+**Seen in Phase 3: more shapes of generated SQL.**
+
+| C# | SQL | Where |
+|---|---|---|
+| `Include(o => o.VendorOrders).ThenInclude(v => v.Items)` | Two `LEFT JOIN`s, one per level | Order detail |
+| `Select(o => new Dto(..., o.VendorOrders.Count))` | `(SELECT COUNT(*) FROM [ordering].[VendorOrders] AS [v] WHERE [o].[Id] = [v].[OrderId])` in the column list | Order list |
+| `FirstOrDefaultAsync(o => o.VendorOrders.Any(v => v.Id == id))` | `WHERE EXISTS (SELECT 1 FROM [ordering].[VendorOrders] ... )` | Load an order by a child's id |
+| One `SaveChangesAsync` after changing several aggregates | One batch with many statements, one transaction | Checkout |
+
+```sql
+UPDATE [inventory].[InventoryItems] SET [Reserved] = @p2, [Version] = @p3
+OUTPUT INSERTED.[RowVersion]                     -- hands back the new row version in the same statement
+WHERE [Id] = @p4 AND [RowVersion] = @p5;         -- 0 rows returned = someone else changed the row
+
+DELETE FROM [inventory].[StockHolds]
+OUTPUT 1                                         -- "a row was affected"; no row back = conflict
+WHERE [Id] = @p31;
+
+INSERT INTO [ordering].[VendorOrders] ([Id], [OrderId], [Status], [VendorId])
+VALUES (@p33, @p34, @p35, @p36),                 -- several rows in one INSERT
+       (@p37, @p38, @p39, @p40);
+```
+
+`OUTPUT` returns values of the rows a statement changed (`INSERTED.` for new values, `DELETED.`
+for old ones). EF Core uses it to learn generated values and to detect concurrency conflicts
+without a second query.
+
+From `LearningProcess.md` sections 12, 15.5, 18 and 21.
 
 ## 25. Normalisation in one page
 

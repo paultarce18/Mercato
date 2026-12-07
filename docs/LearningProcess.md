@@ -2669,3 +2669,200 @@ attempt. Ten parallel requests from ten customers for a product with one unit gi
 | Exception filter | `catch (X) when (condition)`: catch only if the condition holds. |
 | Retry policy | Rules for repeating a failed operation: what, how often, with what delay. |
 | Contention | Many requests competing for the same row. |
+
+---
+
+## 21. From cart to shipped order: checkout, read styles, state machines and ownership (Phase 3)
+
+**Question:** How does checkout change four modules safely? Why are the order list and the
+order detail read in different ways? Where do status rules live? How does a query make sure a
+customer or vendor only sees their own data? Why a second controller with "vendor" in its name,
+and why are there still rows in `CartItems` after checkout?
+
+**Short answer:** checkout is one handler that lets the aggregates do the work and saves once.
+Lists are projections, detail views load the aggregate without tracking. Status rules are a
+state machine inside the aggregate. Ownership is part of the `WHERE` clause. Controllers are
+grouped by resource. A checked-out cart is closed, not emptied.
+
+### 21.1 Checkout (FR-OR-01..03, FR-IN-05, FR-PA-01)
+
+```
+POST /api/v1/customers/{customerId}/cart/checkout      { recipient, street, postalCode, city, country }
+
+1. Load the cart.                                   Ordering
+2. cart.Checkout(orderNumber, address, now)         Ordering   refuses an empty cart or an expired hold (409);
+                                                               builds the Order, one VendorOrder per vendor,
+                                                               copies names and prices (BR-04)
+3. Each hold becomes a reservation.                 Inventory  IStockReservation.ConfirmAsync
+4. Charge the total.                                Payments   IPaymentService → IPaymentGateway (simulated)
+5. order.MarkPaid()                                 Ordering
+6. Save once.                                       ordering, inventory, payments: one transaction
+```
+
+The handler has almost no logic of its own; it puts the aggregates' methods in order. What the
+single save looks like in the log, as one `Executed DbCommand` with 55 parameters:
+
+| Statement | Meaning |
+|---|---|
+| `UPDATE [ordering].[Carts] SET [Status]` | The cart becomes `CheckedOut`. |
+| `UPDATE [inventory].[InventoryItems] SET [Reserved], [Version] ... WHERE [Id] = @p AND [RowVersion] = @p` | Held → reserved, with the concurrency check. |
+| `INSERT INTO [ordering].[Orders]` | Order, address as five columns, total as two. |
+| `INSERT INTO [payments].[Payments]` | The payment record. |
+| `DELETE FROM [inventory].[StockHolds]` | The 15-minute holds are gone. |
+| `INSERT INTO [ordering].[VendorOrders]` (one row per vendor) | The split (FR-OR-03). |
+| `INSERT INTO [ordering].[OrderItems]` | Lines with frozen name and price. |
+
+EF Core orders the statements itself (parents before children); inside one transaction only the
+final state matters. A gap of seconds between two fast statements in a log is a breakpoint, not
+the application.
+
+| Situation | Result |
+|---|---|
+| Empty cart, or a hold expired | 409, domain message; the item must be re-added (FR-CA-04) |
+| No active cart | 404 |
+| Address field missing | 400 |
+| Stock changed at the same instant | Retried automatically (section 20.5) |
+
+**Decisions (ADR-034):** the payment provider is simulated behind `IPaymentGateway` and answers
+at once, so the order is `Paid` in the same request; real providers answer asynchronously
+(webhook, Phase 8). The order number is generated in code (`MER-<date>-<8 hex>`), with the
+unique index as the guard. Domain events are raised but not dispatched yet.
+
+**After extraction** (Phases 8-9) there is no shared transaction: the same flow becomes a saga
+of local transactions connected by events, with compensation (payment declined → order
+rejected, reservations released).
+
+### 21.2 A checked-out cart keeps its items
+
+After checkout `ordering.CartItems` still has the rows. The cart is **closed**, not emptied
+(ADR-012): its status changes, and every cart query asks for `Status = 'Active'`, so the
+customer sees an empty cart and the next item starts a new cart row. The filtered unique index
+(`WHERE [Status] = 'Active'`) allows any number of closed carts per customer and one active.
+The order items are the record of the purchase; closed carts are a convenience copy that a
+scheduled job could purge. The stock holds, by contrast, are deleted at checkout: a hold that
+became a reservation would otherwise count twice.
+
+### 21.3 Two read styles for one aggregate
+
+| | Order list | Order detail |
+|---|---|---|
+| Endpoint | `GET .../orders` | `GET .../orders/{orderId}` |
+| Style | Projection straight to `OrderListItemDto` | `AsNoTracking` load of the aggregate, then mapping |
+| Loads | A few columns of many rows | One order, three levels deep |
+| Calculated values | By the database: `order.VendorOrders.Count` → `COUNT` subquery | By the aggregate: `Subtotal`, `LineTotal` |
+| Why | Nothing is loaded that is not shown | The rules already live in the aggregate; no second copy |
+
+```csharp
+dbContext.Orders.AsNoTracking()
+    .Include(order => order.VendorOrders)                 // level 2
+    .ThenInclude(vendorOrder => vendorOrder.Items)        // level 3: a collection inside a collection
+    .FirstOrDefaultAsync(order => order.Id == orderId && order.CustomerId == customerId, ...);
+```
+
+`ThenInclude` continues from the previous `Include`; the SQL gets one `LEFT JOIN` per level.
+
+**Enums as text.** `JsonStringEnumConverter` is registered once in `Program.cs`, so every enum
+leaves the API as its name (`"status": "Paid"`), not as a number. The contract then does not
+depend on the order of the enum members; the same reason enums are stored as text (ADR-020).
+
+### 21.4 Ownership is part of the query
+
+```csharp
+.FirstOrDefaultAsync(order => order.Id == orderId && order.CustomerId == customerId, ...)   // customer
+if (vendorOrder.VendorId != request.VendorId) { throw new NotFoundException(...); }          // vendor
+```
+
+- An id alone must never be enough to read or change somebody else's data. This bug class is
+  called **IDOR** (insecure direct object reference).
+- "Does not exist" and "belongs to someone else" both answer **404**, so the response does not
+  reveal that the resource exists. (403 would confirm it does.)
+- The rule stays correct when login arrives: only the source of the id changes, from the URL to
+  the token (ADR-030, ADR-032).
+
+### 21.5 State machines live in the aggregate
+
+```
+Order:        Placed ──MarkPaid──▶ Paid ──all vendor orders delivered──▶ Completed
+                 └──Reject──▶ Rejected
+VendorOrder:  Pending ──MarkShipped──▶ Shipped ──MarkDelivered──▶ Delivered
+```
+
+`order.MarkVendorOrderShipped(id)` checks that the order is `Paid` and the vendor order
+`Pending`; anything else throws `InvalidOrderTransitionException` (409). The application cannot
+put an order into an invalid state, because the only way to change one is through methods that
+check the current state. Shipping the same vendor order twice is refused by the state machine,
+and a unique index on `Shipments.VendorOrderId` backs that up.
+
+| Attempt | Result |
+|---|---|
+| Ship a `Pending` vendor order of a `Paid` order | 201 with a tracking number |
+| Ship it again | 409 |
+| Ship another vendor's vendor order | 404 |
+
+**Children through the root.** The URL names a vendor order, but only aggregate roots have
+repositories (TR-13). `IOrderRepository.GetByVendorOrderIdAsync` loads "the order that contains
+this vendor order" (`WHERE EXISTS (...)` in SQL) and the change goes through the order, which
+also raises its `Version`, so two vendors shipping at the same instant are serialised by the
+concurrency check and the retry.
+
+Each vendor fulfils its own part; the parent order's status is derived from its parts.
+
+### 21.6 Four modules, one pattern
+
+| Port owned by Ordering | Answered by | Used in |
+|---|---|---|
+| `IProductCatalog` | Infrastructure query on the catalog | Add to cart |
+| `IStockReservation` (`HoldAsync`, `ReleaseHoldAsync`, `ConfirmAsync`, `ShipAsync`) | Inventory | Cart, checkout, ship |
+| `IPaymentService` | Payments (which owns `IPaymentGateway` to the provider) | Checkout |
+| `IShippingService` | Shipping | Ship |
+
+None of them saves. A port that does no I/O is not asynchronous (`IShippingService.CreateShipment`
+returns a value, not a `Task`); pretending to wait would mislead the reader.
+
+### 21.7 Controllers are grouped by resource
+
+`VendorsController` (`api/v1/vendors`) manages vendors: Catalog module, admin.
+`VendorOrdersController` (`api/v1/vendors/{vendorId}/vendor-orders`) acts on vendor orders:
+Ordering module, vendor. In the second route `vendors/{vendorId}` only says "whose", like
+`customers/{customerId}` for the cart and the orders; the resource is the last noun in the path.
+
+One controller per resource keeps each class to one reason to change, one module and, from
+Phase 4, one authorisation rule. A second controller for a single action is slightly more than
+needed today; the opposite extremes (a controller per use case, or one for everything) are the
+real mistakes.
+
+### 21.8 Where to read the log
+
+The console window of the running API, or View → Output in Visual Studio. To find one request:
+clear the window before sending; search for the `X-Correlation-ID` from the response headers; or
+send your own header value. SQL statements appear only in Development. EF Core may put many
+statements into one `Executed DbCommand` block, so count table names, not blocks.
+
+### 21.9 Interview points
+
+- "Checkout is a single transaction across several aggregates in the monolith; the handler only
+  orchestrates. After extraction it becomes a saga with compensation."
+- "Prices and names are copied onto the order at checkout, so later changes never alter a placed
+  order."
+- "An order is split into one sub-order per vendor; each is fulfilled and tracked independently
+  and the parent's status is derived."
+- "Pick the read style per use case: projection for lists, untracked aggregate for detail views
+  that need calculated values."
+- "Every lookup is scoped by owner in the query itself; a foreign id returns 404. That prevents
+  insecure direct object references."
+- "State transitions are methods on the aggregate that validate the current state; invalid
+  transitions are impossible, not merely unlikely."
+- "External systems sit behind ports: the payment gateway is simulated now and replaced without
+  touching the use case."
+- "Enums cross the API and the database as text, so reordering them cannot change meaning."
+
+### 21.10 Vocabulary
+
+| Term | Meaning here |
+|---|---|
+| Orchestration | A handler calling aggregates and ports in order, with no rules of its own. |
+| State machine | The allowed statuses and transitions of an aggregate, enforced by its methods. |
+| IDOR | Insecure direct object reference: reading or changing data by guessing an id. |
+| Tenant | The owner whose data must be kept apart; in Mercato the vendor (BR-02). |
+| Compensation | An action that undoes an earlier step of a saga (refund, release reservation). |
+| Simulated gateway | A stand-in for an external provider behind the same port. |
