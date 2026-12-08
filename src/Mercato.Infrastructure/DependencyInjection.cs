@@ -8,10 +8,12 @@ using Mercato.Application.Ordering.Carts;
 using Mercato.Application.Ordering.Orders;
 using Mercato.Application.Payments;
 using Mercato.Application.Shipping;
+using Mercato.Infrastructure.Identity;
 using Mercato.Infrastructure.Payments;
 using Mercato.Infrastructure.Persistence;
 using Mercato.Infrastructure.Persistence.Queries;
 using Mercato.Infrastructure.Persistence.Repositories;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -35,6 +37,19 @@ public static class DependencyInjection
                                   ?? throw new InvalidOperationException("Connection string 'Mercato' is not configured.");
 
         services.AddDbContext<MercatoDbContext>(options => options.UseSqlServer(connectionString));
+
+        // ASP.NET Core Identity (ADR-035). AddIdentityCore registers the services that manage users:
+        // UserManager (create a user, hash and check a password), the password hasher and the
+        // validators. It is the "core" variant on purpose: AddIdentity would also set up cookie
+        // login and redirects to a login page, which an API that works with tokens does not want.
+        // AddRoles adds RoleManager; AddEntityFrameworkStores tells both managers to load and save
+        // through MercatoDbContext, the same scoped instance the repositories use.
+        // Password and lockout rules stay at Identity's defaults until login is built (step 3).
+        services
+            .AddIdentityCore<ApplicationUser>()
+            .AddRoles<IdentityRole<Guid>>()
+            .AddEntityFrameworkStores<MercatoDbContext>();
+
         services.AddScoped<IProductQueries, ProductQueries>();
         services.AddScoped<ICategoryQueries, CategoryQueries>();
         services.AddScoped<IVendorQueries, VendorQueries>();

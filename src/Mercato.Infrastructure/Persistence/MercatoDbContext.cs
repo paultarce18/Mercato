@@ -7,6 +7,10 @@ using Mercato.Domain.Notifications;
 using Mercato.Domain.Ordering;
 using Mercato.Domain.Payments;
 using Mercato.Domain.Shipping;
+using Mercato.Infrastructure.Identity;
+using Mercato.Infrastructure.Persistence.Configurations;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 
@@ -17,8 +21,12 @@ namespace Mercato.Infrastructure.Persistence;
 /// change them through their methods, call SaveChangesAsync, and EF writes everything that changed
 /// in one transaction. It exposes one <see cref="DbSet{TEntity}"/> per aggregate root (TR-13);
 /// child entities such as cart items are reached through their root and have no DbSet of their own.
+/// The base class is Identity's own DbContext (ADR-035): it is a normal <see cref="DbContext"/> that
+/// additionally brings the DbSets and the mapping for users and roles (Users, Roles, UserRoles, ...),
+/// so users are saved through this same context and in the same database. The three type arguments
+/// say: our user class, Identity's role class, and Guid as the key type of both.
 /// </summary>
-public sealed class MercatoDbContext : DbContext, IUnitOfWork
+public sealed class MercatoDbContext : IdentityDbContext<ApplicationUser, IdentityRole<Guid>, Guid>, IUnitOfWork
 {
     // SQL Server error numbers for "this value already exists".
     private const int DuplicateKeyInUniqueIndex = 2601;
@@ -82,17 +90,29 @@ public sealed class MercatoDbContext : DbContext, IUnitOfWork
     /// <summary>Forgets everything this context has loaded or changed, without saving (see IUnitOfWork).</summary>
     public void DiscardChanges() => ChangeTracker.Clear();
 
-    /// <summary>Called once by EF when it builds its model of tables, columns and keys.</summary>
-    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    /// <summary>
+    /// Called once by EF when it builds its model of tables, columns and keys.
+    /// The parameter is named "builder" because that is its name in the Identity base class.
+    /// </summary>
+    protected override void OnModelCreating(ModelBuilder builder)
     {
-        ArgumentNullException.ThrowIfNull(modelBuilder);
+        ArgumentNullException.ThrowIfNull(builder);
+
+        // First: Identity defines its seven entity types here (keys, column lengths, indexes).
+        // Leaving this call out fails at start-up with "the entity type IdentityUserLogin<Guid>
+        // requires a primary key to be defined".
+        base.OnModelCreating(builder);
+
+        // Then move those tables into the "identity" schema; it changes what the base call set up,
+        // so it must come after it.
+        IdentityConfiguration.Apply(builder);
 
         // Domain events live only in memory (they are dispatched after saving, TR-24),
         // so EF must not try to map them to tables.
-        modelBuilder.Ignore<DomainEvent>();
+        builder.Ignore<DomainEvent>();
 
         // Finds every IEntityTypeConfiguration<T> class in this assembly and applies it, so adding
         // a new aggregate means adding a configuration class and nothing else here.
-        modelBuilder.ApplyConfigurationsFromAssembly(typeof(MercatoDbContext).Assembly);
+        builder.ApplyConfigurationsFromAssembly(typeof(MercatoDbContext).Assembly);
     }
 }

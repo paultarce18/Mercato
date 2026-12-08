@@ -1,20 +1,27 @@
+using Mercato.Application.Identity;
 using Mercato.Domain.Catalog;
 using Mercato.Domain.Common;
 using Mercato.Domain.Inventory;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 
 namespace Mercato.Infrastructure.Persistence.Seeding;
 
 /// <summary>
-/// Inserts demo data (2 vendors, 4 categories, 20 products with stock) for local development.
+/// Inserts the roles and demo data (2 vendors, 4 categories, 20 products with stock) for local development.
 /// Called from Program.cs in the Development environment only; never runs in production.
 /// </summary>
 public static class DevelopmentDataSeeder
 {
     /// <summary>Seeds the database once. Calling it again on a seeded database does nothing.</summary>
-    public static async Task SeedAsync(MercatoDbContext db)
+    public static async Task SeedAsync(MercatoDbContext db, RoleManager<IdentityRole<Guid>> roleManager)
     {
         ArgumentNullException.ThrowIfNull(db);
+        ArgumentNullException.ThrowIfNull(roleManager);
+
+        // Roles first, and with their own check per role: a database that was seeded before
+        // Phase 4 already has vendors, so the guard below would skip them.
+        await SeedRolesAsync(roleManager).ConfigureAwait(false);
 
         // Idempotent guard: if any vendor exists, the database was seeded before, so we stop.
         if (await db.Vendors.AnyAsync().ConfigureAwait(false))
@@ -59,6 +66,36 @@ public static class DevelopmentDataSeeder
 
         // 4. One SaveChanges = one transaction: either all demo data is stored or none of it.
         await db.SaveChangesAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Creates the roles of <see cref="RoleNames"/> that do not exist yet. It goes through
+    /// RoleManager instead of adding rows directly, because the manager also fills the
+    /// NormalizedName column (the upper-case copy Identity searches by) and validates the role.
+    /// </summary>
+    private static async Task SeedRolesAsync(RoleManager<IdentityRole<Guid>> roleManager)
+    {
+        foreach (string roleName in RoleNames.All)
+        {
+            if (await roleManager.RoleExistsAsync(roleName).ConfigureAwait(false))
+            {
+                continue;
+            }
+
+            // The id is created in code, like every other id (TR-45).
+            IdentityRole<Guid> role = new(roleName) { Id = Guid.CreateVersion7() };
+
+            // Identity reports expected failures as a result object, not as an exception.
+            // CreateAsync saves at once, through the same DbContext.
+            IdentityResult result = await roleManager.CreateAsync(role).ConfigureAwait(false);
+
+            if (!result.Succeeded)
+            {
+                // Cannot happen with our three fixed names; if it does, start-up must stop loudly.
+                string errors = string.Join("; ", result.Errors.Select(error => error.Description));
+                throw new InvalidOperationException($"Role '{roleName}' could not be created: {errors}");
+            }
+        }
     }
 
     /// <summary>

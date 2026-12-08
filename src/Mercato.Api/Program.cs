@@ -6,6 +6,7 @@ using Mercato.Application;
 using Mercato.Infrastructure;
 using Mercato.Infrastructure.Persistence;
 using Mercato.Infrastructure.Persistence.Seeding;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Scalar.AspNetCore;
 using Serilog;
@@ -77,7 +78,9 @@ if (app.Environment.IsDevelopment())
     using IServiceScope scope = app.Services.CreateScope(); // The scope only guarantees that two requests never share the same DbContext object in memory
     MercatoDbContext db = scope.ServiceProvider.GetRequiredService<MercatoDbContext>();
     await db.Database.MigrateAsync().ConfigureAwait(false); // Creates the database if missing, then runs any migrations not yet applied.
-    await DevelopmentDataSeeder.SeedAsync(db).ConfigureAwait(false); // Inserts demo vendors, categories, products and stock (skipped if already seeded).
+    // RoleManager is Identity's service for roles; it was registered by AddInfrastructure and is scoped like the DbContext it saves through.
+    RoleManager<IdentityRole<Guid>> roleManager = scope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole<Guid>>>();
+    await DevelopmentDataSeeder.SeedAsync(db, roleManager).ConfigureAwait(false); // Inserts the roles, then demo vendors, categories, products and stock (each skipped if already there).
 }
 
 app.Run();
