@@ -2,6 +2,7 @@ using Mercato.Application.Catalog.Categories;
 using Mercato.Application.Catalog.Products;
 using Mercato.Application.Catalog.Vendors;
 using Mercato.Application.Common.Abstractions;
+using Mercato.Application.Identity;
 using Mercato.Application.Inventory;
 using Mercato.Application.Ordering;
 using Mercato.Application.Ordering.Carts;
@@ -49,6 +50,24 @@ public static class DependencyInjection
             .AddIdentityCore<ApplicationUser>()
             .AddRoles<IdentityRole<Guid>>()
             .AddEntityFrameworkStores<MercatoDbContext>();
+
+        // Access tokens (ADR-036). The options pattern: bind the "Jwt" configuration section to a
+        // class once, check it, and let any class ask for IOptions<JwtOptions>.
+        // ValidateOnStart runs the checks when the application starts, so a missing signing key
+        // stops the start with a clear message instead of failing at the first login.
+        services
+            .AddOptions<JwtOptions>()
+            .Bind(configuration.GetSection(JwtOptions.SectionName))
+            .Validate(options => !string.IsNullOrWhiteSpace(options.Issuer), "Jwt:Issuer is not configured.")
+            .Validate(options => !string.IsNullOrWhiteSpace(options.Audience), "Jwt:Audience is not configured.")
+            .Validate(options => options.AccessTokenMinutes > 0, "Jwt:AccessTokenMinutes must be greater than zero.")
+            .Validate(
+                options => options.HasUsableSigningKey(),
+                "Jwt:SigningKey is missing or too short. It must be Base64 text of at least 32 bytes, stored in user-secrets (never in appsettings).")
+            .ValidateOnStart();
+
+        // Stateless, so one instance serves the whole application.
+        services.AddSingleton<ITokenService, JwtTokenService>();
 
         services.AddScoped<IProductQueries, ProductQueries>();
         services.AddScoped<ICategoryQueries, CategoryQueries>();

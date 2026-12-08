@@ -3094,3 +3094,70 @@ Migration AddIdentity                                   7 tables in "identity", 
 | `UserManager` / `RoleManager` | The services through which users and roles are created and changed. |
 | Normalised name | Upper-case copy of a name or e-mail that lookups and unique indexes use. |
 | `IdentityResult` | The return value of manager methods: success, or a list of errors. |
+
+---
+
+## 24. Access tokens: issuing and validating a JWT (Phase 4, step 2)
+
+**Question:** How does the API create a token, how does it check one on every request, where
+does the signing key live, and why does the order of two middleware calls matter?
+
+**Short answer:** `JwtTokenService` (Infrastructure, behind the port `ITokenService`) writes the
+claims and signs them with a secret key; the JWT bearer handler validates signature, issuer,
+audience and lifetime on every request and turns the claims into `HttpContext.User`. The key is
+a user-secret. Details, comparison tables and the attack each check prevents are in
+`docs/AuthLearning.md` section 11.
+
+### 24.1 What was built (ADR-036)
+
+```
+Application/Identity/ITokenService.cs, AccessToken.cs, ClaimNames.cs     the port, its result, claim names
+Infrastructure/Identity/JwtOptions.cs                                    settings: issuer, audience, minutes, key
+Infrastructure/Identity/JwtTokenService.cs                               builds and signs (HS256)
+Infrastructure/DependencyInjection.cs                                    options bound + validated at start-up
+Api/Program.cs                                                           AddAuthentication().AddJwtBearer(), UseAuthentication, UseAuthorization
+Api/Controllers/AuthController.cs                                        GET /api/v1/auth/me  [Authorize]
+Api/appsettings.json                                                     "Jwt": issuer, audience, minutes (no key)
+```
+
+### 24.2 The request pipeline after this step
+
+```
+CorrelationId → Serilog request log → ExceptionHandler → HttpsRedirection
+   → UseAuthentication   reads "Authorization: Bearer ...", validates, fills HttpContext.User (never rejects)
+   → UseAuthorization    endpoint has [Authorize]?  no user → 401, user not allowed → 403
+   → controller action
+```
+
+### 24.3 Decisions and their reasons
+
+| Decision | Reason |
+|---|---|
+| HS256, one secret key | The monolith is the only issuer and validator until Keycloak (Phase 7). |
+| 15 minutes | A signed token cannot be revoked; a short life limits the damage of a stolen one. |
+| `role` and `vendor_id` as claims | No database call per request; a change shows after at most 15 minutes. |
+| No e-mail in the token | The payload is readable; ids only (GeneralRules §8). |
+| Port in Application, JWT library in Infrastructure | Same pattern as `IPaymentGateway`; the token format can change without touching use cases. |
+| Options validated at start-up | A missing key stops the start with a clear message. |
+
+### 24.4 Interview points
+
+- "The token service sits behind a port; the application layer asks for a token and does not
+  know it is a JWT."
+- "Validation is signature, issuer, audience and lifetime. I reduced the default five-minute
+  clock skew, otherwise a 15-minute token lives 20."
+- "I switched off inbound claim mapping so claims keep their token names, and told ASP.NET Core
+  which claim holds the roles."
+- "`UseAuthentication` establishes who the caller is, `UseAuthorization` decides; in that order,
+  before the endpoints."
+- "The signing key is configuration from a secret store, checked at start-up, never committed."
+
+### 24.5 Vocabulary
+
+| Term | Meaning here |
+|---|---|
+| Bearer token | A token accepted from whoever presents it, sent in the `Authorization` header. |
+| Signing key | The secret that produces and verifies the token's signature. |
+| Token validation parameters | The rules the bearer handler applies to an incoming token. |
+| Options pattern | Settings bound to a class (`JwtOptions`) and injected as `IOptions<T>`. |
+| User-secrets | A per-developer file outside the repository that overrides `appsettings` in Development. |

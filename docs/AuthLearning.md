@@ -111,7 +111,7 @@ An estimate from job descriptions and enterprise codebases, not a measured ranki
 
 Not in Mercato's plan yet, worth adding: Entra ID (only an open question for Phase 14),
 cookie-based authentication with the BFF pattern, and the OWASP API Security Top 10 as a
-checklist (section 14).
+checklist (section 15).
 
 From `LearningProcess.md` section 22.6.
 
@@ -260,6 +260,87 @@ version-7 id in its constructor (TR-45).
 
 From `LearningProcess.md` section 23.
 
+## 11. Issuing and validating JWTs (Phase 4, step 2)
+
+**The decision (ADR-036).** HS256 with one secret key; 15 minutes; claims `sub`, `role`,
+`vendor_id`, `jti` and the standard ones; no e-mail.
+
+### 11.1 The two halves
+
+```
+ISSUE  (called by login from step 3)             VALIDATE  (every request)
+ITokenService.CreateAccessToken(                 Authorization: Bearer eyJhbGciOi...
+    userId, role, vendorId)                        UseAuthentication → JWT bearer handler:
+  JwtTokenService:                                   1. signature made with our key?
+    claims + iss, aud, iat, nbf, exp                 2. iss = "mercato"?
+    sign with HMAC-SHA256                            3. aud = "mercato-api"?
+  → "header.payload.signature", expiry               4. not expired (30 s tolerance)?
+                                                   ok  → HttpContext.User = the claims
+                                                   bad → anonymous → [Authorize] answers 401
+```
+
+### 11.2 The files
+
+| File | Role |
+|---|---|
+| `Application/Identity/ITokenService.cs`, `AccessToken.cs` | The port and its result. Application does not know the word JWT. |
+| `Application/Identity/ClaimNames.cs` | `sub`, `role`, `vendor_id` as constants, shared by writer and reader. |
+| `Infrastructure/Identity/JwtOptions.cs` | The `Jwt` settings (options pattern). |
+| `Infrastructure/Identity/JwtTokenService.cs` | Builds and signs the token with `JsonWebTokenHandler`. |
+| `Infrastructure/DependencyInjection.cs` | Binds and validates `JwtOptions` at start-up; registers the service. |
+| `Api/Program.cs` | `AddAuthentication().AddJwtBearer()`, the validation parameters, `UseAuthentication()` and `UseAuthorization()`. |
+| `Api/Controllers/AuthController.cs` | `GET /api/v1/auth/me` with `[Authorize]`. |
+| `Api/appsettings.json` | `Jwt:Issuer`, `Jwt:Audience`, `Jwt:AccessTokenMinutes`. The key is **not** here. |
+
+### 11.3 Symmetric against asymmetric signing
+
+| | HS256 (chosen) | RS256 / ES256 |
+|---|---|---|
+| Keys | One secret, used to sign **and** to verify | Private key signs, public key verifies |
+| Who can issue tokens | Everyone who can verify them | Only the holder of the private key |
+| Fits | One application that does both | Several services verifying tokens of one issuer; every identity provider |
+| In Mercato | Phases 4–6 | Phase 7: Keycloak signs, the API fetches the public keys (JWKS) |
+
+### 11.4 What each validation check prevents
+
+| Check | Without it |
+|---|---|
+| Signature | Anyone could write `"role": "Admin"` into a token. |
+| Issuer | A token from another system signed with a key we also trust would pass. |
+| Audience | A token issued for a different API of the same issuer would be accepted here. |
+| Lifetime | A stolen token would work forever. |
+| Algorithm fixed by the server | The classic attack `"alg": "none"`: a token that declares it needs no signature. The library refuses unsigned tokens by default. |
+
+### 11.5 Details that are easy to get wrong
+
+- **Pipeline order:** `UseAuthentication()` then `UseAuthorization()`, both before
+  `MapControllers()`. Authentication only fills `HttpContext.User`; it never rejects a request.
+  Authorisation rejects: 401 when nobody is logged in, 403 when the caller is known but not allowed.
+- **Claim renaming:** by default .NET maps `role` to a long legacy name
+  (`http://schemas.microsoft.com/ws/2008/06/identity/claims/role`) and `sub` to
+  `.../nameidentifier`. `MapInboundClaims = false` keeps the names of the token; `RoleClaimType`
+  and `NameClaimType` then tell ASP.NET Core which claims are "the roles" and "the name".
+- **Clock skew:** the default tolerance is 5 minutes, so a 15-minute token lives 20. Set to
+  30 seconds.
+- **The key is a secret:** `dotnet user-secrets` in Development, an environment variable
+  elsewhere (GR-31). Whoever has it can make themselves Admin. `ValidateOnStart` stops the
+  application when it is missing instead of failing at the first login.
+- **Bearer means "whoever carries it":** the token is the proof; there is no second factor per
+  request. Hence HTTPS only, short lifetime, and never in logs or URLs.
+- **Decoding is not validating:** jwt.io shows the payload of any token. Useful for learning;
+  never paste a production token there.
+
+### 11.6 Options pattern in one paragraph
+
+A group of settings gets a class (`JwtOptions`), is bound to a configuration section once
+(`AddOptions<JwtOptions>().Bind(...)`), validated (`.Validate(...)`, `.ValidateOnStart()`) and
+injected as `IOptions<JwtOptions>`. The values come from the configuration sources in order:
+`appsettings.json`, `appsettings.{Environment}.json`, user-secrets (Development), environment
+variables. A later source overrides an earlier one, which is how the key gets in without being
+in a file.
+
+From `LearningProcess.md` section 24.
+
 ---
 
 # Part D – Roadmap of this file
@@ -267,8 +348,8 @@ From `LearningProcess.md` section 23.
 | Step | Topic | Status |
 |---|---|---|
 | 1 | Identity user store, roles | Done, section 10 |
-| 2 | Issuing and validating JWTs, signing key, pipeline order | Next |
-| 3 | Register and log in, password and lockout rules | |
+| 2 | Issuing and validating JWTs, signing key, pipeline order | Done, section 11 |
+| 3 | Register and log in, password and lockout rules | Next |
 | 4 | Refresh tokens: storage, rotation, reuse, log out | |
 | 5 | `ICurrentUser`, roles and policies, 401/403 as ProblemDetails | |
 | 6 | Ids from the token, ownership checks (BR-02) | |
@@ -281,7 +362,7 @@ From `LearningProcess.md` section 23.
 
 # Part E – Reference
 
-## 11. Interview points
+## 12. Interview points
 
 - "Authentication answers who you are, authorisation what you may do: 401 against 403."
 - "A JWT is signed, not encrypted. The API validates signature, issuer, audience and expiry and
@@ -303,8 +384,16 @@ From `LearningProcess.md` section 23.
   only ids and ports, so replacing Identity with an external provider does not touch them."
 - "Vendor is the tenant: the user row carries a vendor id, it travels in the token, and
   handlers compare it with the owner of the row."
+- "Validating a JWT means signature, issuer, audience and lifetime; skipping the audience check
+  lets a token meant for another API in."
+- "HS256 shares one secret between issuer and validator; with more than one validating service
+  I use asymmetric keys so that services can verify but not issue."
+- "Authentication middleware only establishes the identity; authorisation middleware decides.
+  That is why their order in the pipeline matters."
+- "Secrets such as the signing key come from user-secrets or environment variables and are
+  validated at start-up through the options pattern."
 
-## 12. Vocabulary
+## 13. Vocabulary
 
 | Term | Meaning here |
 |---|---|
@@ -325,8 +414,13 @@ From `LearningProcess.md` section 23.
 | Lockout | Temporary block after too many wrong passwords. |
 | Tenant | The owner whose data is kept apart; in Mercato the vendor. |
 | IDOR | Insecure direct object reference: reaching somebody else's data by guessing an id. |
+| Bearer token | A token that is accepted from whoever presents it. |
+| HS256 / RS256 | Signing algorithms: one shared secret (HMAC) / a private and a public key (RSA). |
+| JWKS | JSON Web Key Set: the public keys of an issuer, published at a URL. |
+| Clock skew | Tolerated difference between the clocks of issuer and validator. |
+| Options pattern | Settings bound to a class and injected as `IOptions<T>`. |
 
-## 13. Where the security rules of the repo are
+## 14. Where the security rules of the repo are
 
 | Rule | Where |
 |---|---|
@@ -336,7 +430,7 @@ From `LearningProcess.md` section 23.
 | Tenancy enforced in the application layer | BR-02, TR-15 |
 | Every endpoint declares a role or policy | FR-ID-05 |
 
-## 14. OWASP API Security Top 10, mapped to Mercato
+## 15. OWASP API Security Top 10, mapped to Mercato
 
 Filled in as the phases reach each item.
 

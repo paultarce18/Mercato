@@ -3,11 +3,16 @@ using Asp.Versioning;
 using Mercato.Api.ErrorHandling;
 using Mercato.Api.Middleware;
 using Mercato.Application;
+using Mercato.Application.Identity;
 using Mercato.Infrastructure;
+using Mercato.Infrastructure.Identity;
 using Mercato.Infrastructure.Persistence;
 using Mercato.Infrastructure.Persistence.Seeding;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
+using Microsoft.IdentityModel.Tokens;
 using Scalar.AspNetCore;
 using Serilog;
 
@@ -43,6 +48,56 @@ builder.Services.ConfigureHttpJsonOptions(options => options.SerializerOptions.C
 // Application layer: MediatR and (later) validators and behaviours.
 builder.Services.AddApplication(builder.Configuration["MediatR:LicenseKey"]);
 
+// Authentication (ADR-036): "who is calling?". The JWT bearer handler reads the header
+// "Authorization: Bearer <token>" of every request and validates the token. "Bearer" means:
+// whoever carries (bears) the token is accepted as its owner, so it must travel over HTTPS only.
+// Naming the scheme as the default makes [Authorize] use it without saying so on every controller.
+builder.Services
+    .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer();
+
+// What "valid" means. Configured this way (and not inside AddJwtBearer) because the values come
+// from JwtOptions, which exists only once the container is built; Configure<T> hands it in then.
+builder.Services
+    .AddOptions<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme)
+    .Configure<IOptions<JwtOptions>>((bearerOptions, jwtOptions) =>
+    {
+        JwtOptions jwt = jwtOptions.Value;
+
+        // By default .NET renames incoming claims to long legacy names ("role" becomes
+        // "http://schemas.microsoft.com/ws/2008/06/identity/claims/role"). Off: a claim keeps the name it has in the token.
+        bearerOptions.MapInboundClaims = false;
+
+        bearerOptions.TokenValidationParameters = new TokenValidationParameters
+        {
+            // 1. Signature: was the token signed with our key, and is it unchanged since?
+            ValidateIssuerSigningKey = true,
+            IssuerSigningKey = new SymmetricSecurityKey(Convert.FromBase64String(jwt.SigningKey)),
+
+            // 2. Issuer: did this API issue it?
+            ValidateIssuer = true,
+            ValidIssuer = jwt.Issuer,
+
+            // 3. Audience: was it issued for this API? Without this check a token made for
+            //    another application that trusts the same issuer would be accepted here.
+            ValidateAudience = true,
+            ValidAudience = jwt.Audience,
+
+            // 4. Lifetime: not expired. The default tolerance for clock differences is 5 minutes,
+            //    which would turn a 15-minute token into a 20-minute one; 30 seconds is enough.
+            ValidateLifetime = true,
+            ClockSkew = TimeSpan.FromSeconds(30),
+
+            // Which claims ASP.NET Core treats as "the name" and "the roles" of the caller.
+            // [Authorize(Roles = "Admin")] compares against the claim named here.
+            NameClaimType = ClaimNames.Subject,
+            RoleClaimType = ClaimNames.Role,
+        };
+    });
+
+// Authorisation: "may this caller do this?". Needed for [Authorize]; roles and policies follow in step 5.
+builder.Services.AddAuthorization();
+
 // Logging: Serilog becomes the engine behind ILogger<T>; sinks and levels come from appsettings (GeneralRules §8).
 builder.Services.AddSerilog((services, loggerConfiguration) => loggerConfiguration
     .ReadFrom.Configuration(builder.Configuration)
@@ -68,6 +123,13 @@ if (app.Environment.IsDevelopment())
 }
 
 app.UseHttpsRedirection();
+
+// Order matters: first find out who is calling (fills HttpContext.User from the token), then
+// decide whether they may ([Authorize]), and only then run the controller action.
+// A request without a token still passes UseAuthentication, as an anonymous caller; it is
+// UseAuthorization that answers 401 when the endpoint requires a logged-in user.
+app.UseAuthentication();
+app.UseAuthorization();
 app.MapControllers();
 
 // Development only (TR-42): apply pending EF migrations, then insert demo data.
