@@ -91,8 +91,9 @@ Details and the folder tree: `docs/ARCHITECTURE.md` §5.3. In short:
 - `docs/REQUIREMENTS-V1.md` — the version being built: every module, minimal use cases, three roles, growth path in §8.
 - `docs/REQUIREMENTS.md` — the final functional goal (all roles, returns, reviews, payouts…).
 - `docs/ARCHITECTURE.md` — technical requirements: deployables, projects and dependency rule, modules, request/event flow, data ownership, cross-cutting concerns, environments, evolution path, V1 footprint.
-- `docs/LearningProcess.md` — explanations captured during the phases (sections 1–21: layers and modules, EF Core, dependency injection, async, the request pipeline, building use cases, the cart, checkout), each with interview points; append a section per topic when the user asks to save an explanation.
+- `docs/LearningProcess.md` — explanations captured during the phases (sections 1–23: layers and modules, EF Core, dependency injection, async, the request pipeline, building use cases, the cart, checkout), each with interview points; append a section per topic when the user asks to save an explanation.
 - `docs/SQLLearning.md` — SQL syntax and database concepts with examples on Mercato's tables; the database topics of `LearningProcess.md` are collected there. Add SQL-related explanations to it.
+- `docs/AuthLearning.md` — authentication, authorisation, JWT, Identity and API security explained on Mercato's code; the security topics of `LearningProcess.md` (section 22 onwards) are collected and extended there, with a roadmap per Phase 4 step. Add security-related explanations to it.
 - `docs/DBArchitecture.md` — the relational schema: schemas, tables, relationships, constraints.
 - `docs/Rules/` — rule files (see above).
 

@@ -3009,3 +3009,88 @@ An estimate from job descriptions and enterprise codebases, not a measured ranki
 | Scope | What an access token is allowed to be used for. |
 | Policy | A named authorisation rule in ASP.NET Core (`RequireVendor`), built from roles and claims. |
 | BFF | Backend for frontend: a server part that holds the tokens for a browser application. |
+
+---
+
+## 23. The user store: ASP.NET Core Identity inside MercatoDbContext (Phase 4, step 1)
+
+**Question:** What did the first step of Phase 4 add, why does it come before login and
+tokens, and what will use it later? What kinds of users does Mercato have?
+
+**Short answer:** it gave the database a place for users and roles, using ASP.NET Core
+Identity. Nothing is protected yet and nobody can log in; but login, tokens and policies all
+need a user to look up, so the store comes first. Security topics are collected, in more
+detail, in `docs/AuthLearning.md` (this section is its section 10; section 22 is its Part A).
+
+### 23.1 Before and after
+
+| | Before Phase 4 | After step 1 | After Phase 4 |
+|---|---|---|---|
+| Who is the caller? | Whatever id the request contains (ADR-030, ADR-032) | The same | The user in the token |
+| Users in the database | None | Tables exist, three roles, no users | Admin, vendor users, customers |
+
+### 23.2 The users (REQUIREMENTS-V1 §2)
+
+| Who | Created by | Can do |
+|---|---|---|
+| Visitor | – | Browse products and categories |
+| Customer | Registers | Cart, checkout, own orders |
+| Vendor user | An Admin, for exactly one vendor | Own products, stock, own vendor orders |
+| Admin | Seed | Vendors, vendor users, categories, all vendor orders |
+
+One role per user; a vendor user has exactly one vendor (BR-01); a vendor reads and writes only
+its own rows (BR-02).
+
+### 23.3 What was built (ADR-035)
+
+```
+Application/Identity/RoleNames.cs                       constants Admin, Vendor, Customer
+Infrastructure/Identity/ApplicationUser.cs              IdentityUser<Guid> + Guid? VendorId
+Infrastructure/Persistence/MercatoDbContext.cs          : IdentityDbContext<ApplicationUser, IdentityRole<Guid>, Guid>
+Infrastructure/Persistence/Configurations/IdentityConfiguration.cs   tables → schema "identity"
+Infrastructure/DependencyInjection.cs                   AddIdentityCore + AddRoles + AddEntityFrameworkStores
+Persistence/Seeding/DevelopmentDataSeeder.cs            creates missing roles through RoleManager
+Migration AddIdentity                                   7 tables in "identity", no other table touched
+```
+
+- **Same context, own schema.** One migration stream, one transaction scope; the tables sit in
+  `identity` like every module's tables sit in its schema (TR-41).
+- **The user type stays in Infrastructure.** `ApplicationUser` derives from a framework class,
+  so the Domain does not get a `User`; Application will use ports (`ICurrentUser`, a token
+  service), the same pattern as `IPaymentGateway`.
+- **`VendorId` on the user has no foreign key** (ADR-017): the vendor is in the Catalog module.
+- **`base.OnModelCreating` first**, then our renaming; Identity defines its model in the base.
+- **`AddIdentityCore`**, because `AddIdentity` adds cookie login, which a token API does not
+  want.
+- **Roles are seeded with their own check**, since the existing "any vendor?" guard would skip
+  them on a database seeded before Phase 4.
+
+### 23.4 How later steps use it
+
+| Step | Uses |
+|---|---|
+| Register, log in | `UserManager` creates the user and checks the password |
+| Tokens | User id, role and `VendorId` become claims |
+| Policies | `[Authorize(Roles = RoleNames.Admin)]` compares against the role claim |
+| Ids from the token | `CartController` stops reading `customerId` from the URL |
+| Phase 7, Keycloak | Passwords move out; Mercato keeps what it must know, mainly user → vendor |
+
+### 23.5 Interview points
+
+- "ASP.NET Core Identity gives me the user store, password hashing and lockout; it does not
+  issue tokens, that is separate."
+- "I used `AddIdentityCore` for an API: managers and stores without cookie authentication."
+- "Users are written through `UserManager`, never directly, because it normalises names,
+  hashes passwords and maintains the security stamp."
+- "The Identity tables share the DbContext but have their own schema; there are no foreign
+  keys from business tables into them, so the module stays replaceable."
+
+### 23.6 Vocabulary
+
+| Term | Meaning here |
+|---|---|
+| User store | The tables and classes that hold users and roles. |
+| `IdentityDbContext` | A `DbContext` base class that adds Identity's tables to the model. |
+| `UserManager` / `RoleManager` | The services through which users and roles are created and changed. |
+| Normalised name | Upper-case copy of a name or e-mail that lookups and unique indexes use. |
+| `IdentityResult` | The return value of manager methods: success, or a list of errors. |

@@ -3,7 +3,7 @@
 > SQL syntax and database concepts, with short examples on Mercato's own tables.
 > For re-reading and interview preparation. Dialect: **T-SQL** (SQL Server); where other
 > databases differ, it is noted. Companion to `LearningProcess.md`: the database topics of that
-> file are collected here (sections 15-24), each with a pointer back to the original section.
+> file are collected here (sections 15-24 and 28), each with a pointer back to the original section.
 
 The tables used in the examples (see `DBArchitecture.md` for the full model):
 
@@ -18,6 +18,9 @@ ordering.CartItems     (Id, CartId, ProductId, VendorId, ProductName, UnitPriceA
 ordering.Orders        (Id, OrderNumber, CustomerId, Status, TotalAmount, TotalCurrency, PlacedAt, ...)
 ordering.VendorOrders  (Id, OrderId, VendorId, Status)
 ordering.OrderItems    (Id, VendorOrderId, ProductId, ProductName, UnitPriceAmount, UnitPriceCurrency, Quantity)
+identity.Users         (Id, VendorId, UserName, NormalizedUserName, Email, NormalizedEmail, PasswordHash, ...)   since Phase 4
+identity.Roles         (Id, Name, NormalizedName)
+identity.UserRoles     (UserId, RoleId)
 ```
 
 ---
@@ -564,7 +567,8 @@ Server  →  Database (mercato)  →  Schema (catalog)  →  Table (Products)  �
 ```
 
 Without one, SQL Server uses the default schema `dbo`. Mercato has one schema per module
-(TR-41): `catalog`, `inventory`, `ordering`, `payments`, `shipping`, `notifications`. It shows
+(TR-41): `catalog`, `inventory`, `ordering`, `payments`, `shipping`, `notifications` and, since
+Phase 4, `identity`. It shows
 which module owns a table, and extracting a module later is a schema move. Naming trap: in the
 SQL standard "catalog" can mean the database itself; here it is only the name of one schema.
 
@@ -601,7 +605,8 @@ From `LearningProcess.md` sections 4.2-4.4 and 11.3.
 ## 19. Join tables: many-to-many
 
 A column cannot hold a list, so a many-to-many relationship needs a third table with one row per
-link. Mercato V1 has none (a product has exactly one category); if a product could have several:
+link. Mercato has one real join table since Phase 4, `identity.UserRoles` (section 28). The
+catalog has none (a product has exactly one category); if a product could have several:
 
 ```sql
 CREATE TABLE catalog.ProductCategories (
@@ -966,3 +971,100 @@ at the price paid, even after the product is renamed or repriced (BR-04). The sa
 | `PRIMARY KEY` `FOREIGN KEY` `UNIQUE` `CHECK` `DEFAULT` `NOT NULL` | Constraints. |
 | `INDEX` | A sorted lookup structure on columns. |
 | `VIEW` | A stored query, used like a table. |
+
+---
+
+# Part E – Added with later phases
+
+## 28. The identity tables (Phase 4)
+
+ASP.NET Core Identity brought seven tables, created by the migration `AddIdentity` in the new
+schema `identity`. Three are used in V1:
+
+```sql
+CREATE TABLE [identity].[Users] (
+    Id                 UNIQUEIDENTIFIER NOT NULL PRIMARY KEY,   -- created in code (Guid v7)
+    VendorId           UNIQUEIDENTIFIER NULL,                   -- ours; no foreign key (other module)
+    UserName           NVARCHAR(256) NULL,
+    NormalizedUserName NVARCHAR(256) NULL,                      -- upper-case copy, see below
+    Email              NVARCHAR(256) NULL,
+    NormalizedEmail    NVARCHAR(256) NULL,
+    PasswordHash       NVARCHAR(MAX) NULL,
+    ...                                                         -- stamps, lockout, flags
+);
+CREATE TABLE [identity].[Roles] (Id UNIQUEIDENTIFIER PRIMARY KEY, Name NVARCHAR(256), NormalizedName NVARCHAR(256), ...);
+CREATE TABLE [identity].[UserRoles] (
+    UserId UNIQUEIDENTIFIER NOT NULL REFERENCES [identity].[Users](Id) ON DELETE CASCADE,
+    RoleId UNIQUEIDENTIFIER NOT NULL REFERENCES [identity].[Roles](Id) ON DELETE CASCADE,
+    PRIMARY KEY (UserId, RoleId)
+);
+```
+
+`identity` must be written in square brackets: `IDENTITY` is a T-SQL keyword (the
+auto-increment property of a column), so `[identity].[Users]` is the safe spelling.
+
+### 28.1 A real join table
+
+`UserRoles` is the many-to-many table of section 19: one row per link, a **composite primary
+key** so the same link cannot exist twice, and two foreign keys that cascade (a link has no
+meaning without its user or its role). Identity allows several roles per user; Mercato's rule
+"one role per user" (BR-01) is enforced by the application, not by this table.
+
+```sql
+-- Every user with their role
+SELECT u.Email, r.Name AS Role, u.VendorId
+FROM   [identity].[Users]     AS u
+JOIN   [identity].[UserRoles] AS ur ON ur.UserId = u.Id
+JOIN   [identity].[Roles]     AS r  ON r.Id = ur.RoleId
+ORDER BY r.Name, u.Email;
+
+-- How many users per role, including roles nobody has yet
+SELECT r.Name, COUNT(ur.UserId) AS Users
+FROM   [identity].[Roles] AS r
+LEFT JOIN [identity].[UserRoles] AS ur ON ur.RoleId = r.Id
+GROUP BY r.Name;
+
+-- The users of one vendor: a join across modules works in SQL even without a foreign key
+SELECT v.Name AS Vendor, u.Email
+FROM   [identity].[Users] AS u
+JOIN   catalog.Vendors    AS v ON v.Id = u.VendorId;
+```
+
+The last query is fine for looking around in SSMS. Application code does not join across
+modules (TR-12); it would stop working the day the module moves to its own database.
+
+### 28.2 Normalised columns and filtered unique indexes
+
+```sql
+CREATE UNIQUE INDEX UserNameIndex ON [identity].[Users] (NormalizedUserName) WHERE NormalizedUserName IS NOT NULL;
+CREATE        INDEX EmailIndex    ON [identity].[Users] (NormalizedEmail);
+CREATE UNIQUE INDEX RoleNameIndex ON [identity].[Roles] (NormalizedName)     WHERE NormalizedName IS NOT NULL;
+```
+
+| Observation | Explanation |
+|---|---|
+| Two columns for one value (`Email`, `NormalizedEmail`) | The application stores an upper-case copy and searches by it: `WHERE NormalizedEmail = 'ANA@X.COM'`. The comparison is then case-insensitive whatever the collation of the database is, and it can use the index. `WHERE UPPER(Email) = ...` could not: a function on the column hides it from the index. |
+| `WHERE ... IS NOT NULL` on the unique indexes | A **filtered** index, the same feature as "one active cart per customer" (section 21). SQL Server treats `NULL` as a value in a unique index, so without the filter only one row could have no user name. |
+| `EmailIndex` is not unique | Identity checks unique e-mails in code, and only when that option is switched on. The user name is what the database guarantees. |
+| `NVARCHAR(256)` for names, `NVARCHAR(MAX)` for `PasswordHash` | A `MAX` column cannot be an index key; searchable columns get a length, columns that are only read do not need one. |
+
+### 28.3 Two kinds of keys in one schema
+
+| Table | Key | Created by |
+|---|---|---|
+| `Users`, `Roles` | `UNIQUEIDENTIFIER` | The application (Guid version 7, TR-45) |
+| `UserRoles` | Composite (`UserId`, `RoleId`) | – |
+| `UserClaims`, `RoleClaims` | `INT IDENTITY(1,1)` | The database, counting up |
+
+`IDENTITY(1,1)` is SQL Server's auto-increment: start at 1, add 1 per row. The application
+learns the value only after the insert. Mercato's own tables avoid that (the id is known
+before saving, which a cart needs for its stock hold); these two tables are Identity's design.
+
+### 28.4 What a migration of a library looks like
+
+The migration starts with `EnsureSchema("identity")` (`CREATE SCHEMA` if it is missing), creates
+parents before children (`Roles`, `Users`, then the tables that reference them) and its `Down`
+method drops them in the opposite order. No existing table is altered: nothing in `catalog` or
+`ordering` has a foreign key into `identity`.
+
+From `LearningProcess.md` section 23; the security side is in `AuthLearning.md` section 10.

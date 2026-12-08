@@ -63,7 +63,7 @@ npm start                                      # http://localhost:4200
 - `docs/ARCHITECTURE.md` — deployables, projects, modules, request/event flow, data ownership.
 - `docs/DECISIONS.md` — architecture decision records (ADR-001…034) and the per-phase log.
 - `docs/DBArchitecture.md` — the database schema.
-- `docs/LearningProcess.md`, `docs/SQLLearning.md` — explanations and interview notes written along the way.
+- `docs/LearningProcess.md`, `docs/SQLLearning.md`, `docs/AuthLearning.md` — explanations and interview notes written along the way.
 - `docs/Rules/` — engineering rules (general, Angular).
 - `docs/LearningProcess.md` — notes on the reasoning behind the design, for re-reading.
 
