@@ -2866,3 +2866,146 @@ statements into one `Executed DbCommand` block, so count table names, not blocks
 | Tenant | The owner whose data must be kept apart; in Mercato the vendor (BR-02). |
 | Compensation | An action that undoes an earlier step of a saga (refund, release reservation). |
 | Simulated gateway | A stand-in for an external provider behind the same port. |
+
+---
+
+## 22. Authentication and API security: the technologies and where Mercato uses them (Phase 4)
+
+**Question:** A full-stack developer is expected to know "securing APIs", JWT and identity
+management. Which technologies are behind those words, which of them does Mercato use and in
+which phase, where does OAuth fit, and what do .NET job descriptions ask for most?
+
+**Short answer:** they are three layers of one thing. Identity management stores users and
+checks passwords, a JWT carries the result of that check to the API, and securing the API means
+validating the token and deciding what its owner may do. Mercato first builds all three itself
+(Phase 4: ASP.NET Core Identity and its own JWT), then hands login to a separate identity
+provider through OAuth 2.0 / OpenID Connect (Phase 7: Keycloak), which is how most companies
+work.
+
+### 22.1 Two questions that must not be mixed up
+
+| | Authentication | Authorisation |
+|---|---|---|
+| Question | Who is calling? | May this caller do this, on this data? |
+| Failure | **401** Unauthorized: no token, or an invalid one | **403** Forbidden: valid token, not allowed |
+| In Mercato | Login, token validation | Roles (`Admin`, `Vendor`, `Customer`), policies, ownership checks |
+
+### 22.2 The topics and Mercato's technology for each
+
+| Topic | What it answers | Technology in Mercato | Phase |
+|---|---|---|---|
+| Identity management | Who are the users, where are they stored, how are passwords and roles handled? | ASP.NET Core Identity: users, password hashing, lockout, roles, in the `identity` schema of SQL Server (ADR-035). Later Keycloak as a separate identity provider. | 4, then 7 |
+| JWT | How does the API know the caller without a session on the server? | A signed access token (15 minutes) with claims (user id, role, vendor id) and a refresh token (7 days, rotated). | 4 |
+| Securing APIs | Who may call which endpoint, on which data? | JWT bearer validation, roles and policies, ownership checks (a vendor sees only its own rows, BR-02), 401/403 as ProblemDetails, HTTPS, secrets outside Git. | 4 |
+| OAuth 2.0 / OpenID Connect | How does an application get a token from a separate login server instead of handling passwords itself? | Keycloak; Authorization Code + PKCE in Angular (`angular-oauth2-oidc`); client-credentials tokens between services. | 7, 9 |
+| Frontend | How does the browser application carry and renew the token? | HTTP interceptor, route guards, refresh, redirect to login on 401. | 5 |
+| Edge | What is checked before a request reaches a service? | YARP gateway: token validation, rate limiting. | 9 |
+
+### 22.3 JWT in one picture
+
+A JSON Web Token is three Base64Url parts separated by dots: `header.payload.signature`.
+
+```
+header     { "alg": "HS256", "typ": "JWT" }
+payload    { "sub": "<user id>", "role": "Vendor", "vendor_id": "<vendor id>",
+             "iss": "mercato", "aud": "mercato-api", "exp": 1796726400 }
+signature  computed over header + payload with the signing key
+```
+
+- The payload is **readable by anyone** who holds the token; it is signed, not encrypted. No
+  secrets go into it.
+- The API trusts the payload only because the signature is valid, and it checks issuer,
+  audience and expiry as well. No database call is needed per request: that is what
+  "stateless" means.
+- The price of stateless: an access token cannot be taken back before it expires. So it lives
+  for minutes, and a **refresh token** (long-lived, stored on the server, revocable, replaced
+  on every use) is exchanged for a new one. Log out = revoke the refresh token (FR-ID-03).
+- Each entry of the payload is a **claim**. After Phase 4 `vendorId` and `customerId` come
+  from claims, not from the URL or the body (replaces ADR-030 and ADR-032).
+
+### 22.4 OAuth 2.0, OpenID Connect and JWT are three different things
+
+| Name | What it is |
+|---|---|
+| OAuth 2.0 | A standard for how a client obtains an **access token** from an authorisation server. It is about delegated access to an API, not about login. |
+| OpenID Connect (OIDC) | A layer on top of OAuth 2.0 that adds login: an **ID token** and a standard way to learn who the user is. |
+| JWT | Only the token **format** that both usually use. |
+
+"OAuth" in a job description nearly always means OAuth 2.0 with OIDC. The flows worth knowing:
+
+| Flow | Used by | In Mercato |
+|---|---|---|
+| Authorization Code + PKCE | Browser and mobile applications: the user logs in on the provider's page, the application never sees the password | Angular against Keycloak (Phase 7) |
+| Client credentials | One service calling another, no user involved | Service to service (Phase 9) |
+| Refresh token | Getting a new access token without a new login | Phases 4 and 7 |
+
+### 22.5 Why Mercato builds it twice
+
+Phase 4 is deliberately **not** OAuth: the API takes e-mail and password itself and issues its
+own token. That shows what a token contains, how validation works and why refresh tokens are
+rotated. In Phase 7 login moves to Keycloak: the API no longer sees a password and only
+validates tokens that somebody else issued. Most companies work the second way; having built
+the first makes the second understandable.
+
+| | Phase 4: own tokens | Phase 7: identity provider |
+|---|---|---|
+| Who checks the password | The Mercato API (ASP.NET Core Identity) | Keycloak |
+| Who issues the token | The Mercato API | Keycloak |
+| What the API does | Issues and validates | Validates only |
+| Good | No extra system, everything visible | Single sign-on, MFA, social login, password policy for free; one login for many applications |
+| Bad | Every security feature is ours to build and to get right | One more system to run and to understand |
+
+### 22.6 What .NET full-stack roles ask for
+
+An estimate from job descriptions and enterprise codebases, not a measured ranking:
+
+1. OAuth 2.0 / OIDC concepts: the flows, access vs ID vs refresh token, scopes and claims.
+2. JWT bearer authentication in ASP.NET Core: what is validated and where.
+3. Authorisation in ASP.NET Core: roles, policies, resource-based checks, multi-tenancy.
+4. Microsoft Entra ID (formerly Azure AD) with the MSAL libraries; the usual provider in
+   Microsoft-centred companies.
+5. ASP.NET Core Identity, for applications that store their own users.
+6. Another provider: Keycloak, Duende IdentityServer (common in older .NET codebases),
+   OpenIddict, Auth0, Okta.
+7. Web security basics: OWASP Top 10, CORS, XSS and CSRF, cookies vs tokens in the browser,
+   secret management.
+
+**Not in Mercato's plan yet, worth adding:**
+
+- **Entra ID** is only an open question for Phase 14. The concepts are the same as with
+  Keycloak, but the product name is what job descriptions list.
+- **Cookie-based authentication and the BFF pattern** (backend for frontend: the server keeps
+  the tokens, the browser only holds a cookie), increasingly the recommended setup for browser
+  applications.
+- **OWASP API Security Top 10** as a checklist. Its first item, broken object-level
+  authorisation, is the IDOR of section 21.4: until Phase 4 adds the owner check,
+  `UpdateProduct` would let one vendor edit another vendor's product.
+
+### 22.7 Interview points
+
+- "Authentication answers who you are, authorisation what you may do: 401 against 403."
+- "A JWT is signed, not encrypted. The API validates signature, issuer, audience and expiry and
+  needs no database call per request."
+- "Access tokens are short-lived because they cannot be revoked; refresh tokens are stored,
+  rotated on every use and revoked at log out."
+- "OAuth 2.0 is about obtaining access tokens, OpenID Connect adds login on top, JWT is the
+  format. Browser applications use Authorization Code with PKCE, services use client
+  credentials."
+- "I first issued my own JWTs with ASP.NET Core Identity, then moved login to an identity
+  provider. The API went from issuing and validating tokens to validating only."
+- "Ids of the caller come from token claims, never from the URL or the body; every query is
+  scoped by owner."
+
+### 22.8 Vocabulary
+
+| Term | Meaning here |
+|---|---|
+| Identity provider (IdP) | The system that logs users in and issues tokens: the Mercato API in Phase 4, Keycloak from Phase 7. |
+| Claim | One statement about the caller inside a token (`sub`, `role`, `vendor_id`). |
+| Access token | Short-lived token sent with every API call in the `Authorization: Bearer` header. |
+| Refresh token | Long-lived, server-stored token exchanged for a new access token. |
+| ID token | OIDC token that tells the client application who logged in; not sent to APIs. |
+| PKCE | Proof Key for Code Exchange: protects the Authorization Code flow for clients that cannot keep a secret. |
+| Scope | What an access token is allowed to be used for. |
+| Policy | A named authorisation rule in ASP.NET Core (`RequireVendor`), built from roles and claims. |
+| BFF | Backend for frontend: a server part that holds the tokens for a browser application. |
